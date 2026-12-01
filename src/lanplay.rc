@@ -1,0 +1,22 @@
+// The app icon (Explorer, taskbar, notification area) and the version shown in Properties.
+1 ICON "lanplay.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,3,0,0
+PRODUCTVERSION 0,3,0,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "041604B0"
+    BEGIN
+      VALUE "CompanyName", "Buzato"
+      VALUE "FileDescription", "LANPlay: Remote Play do PS5 na rede local"
+      VALUE "ProductName", "LANPlay"
+      VALUE "ProductVersion", "0.3.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x416, 1200
+  END
+END

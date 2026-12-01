@@ -1,0 +1,205 @@
+#include "remote.hpp"
+
+#include "http.hpp"
+#include "psn.hpp"
+#include "store.hpp"
+
+#include <SDL3/SDL.h>
+#include <json-c/json.h>
+
+extern "C" {
+#include <lanplay_bridge.h>
+}
+
+#include <windows.h>
+#include <wincrypt.h>
+
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+
+// The official Remote Play app's OAuth client (as chiaki-ng and LANPlay for the Mac use it).
+static const char *kClientID = "ba495a24-818c-472b-b12d-ff231c1b5745";
+static const char *kClientSecret = "mvaiZkRsAsI1IBkY";
+static const char *kRedirect = "https://remoteplay.dl.playstation.net/remoteplay/redirect";
+static const char *kScope = "psn:clientapp referenceDataService:countryConfig.read pushNotification:webSocket.desktop.connect "
+                            "sessionManager:remotePlaySession.system.update";
+static const char *kTokenURL = "https://auth.api.sonyentertainmentnetwork.com/2.0/oauth/token";
+
+static std::string basicAuth() {
+	std::string pair = std::string(kClientID) + ":" + kClientSecret;
+	return "Authorization: Basic " + base64Encode((const uint8_t *)pair.data(), pair.size());
+}
+
+static std::string dataPath() {
+	char *dir = SDL_GetPrefPath("Buzato", "LANPlay");
+	std::string p = std::string(dir ? dir : "") + "psn-remote.dat";
+	SDL_free(dir);
+	return p;
+}
+
+static std::string jstr(json_object *o, const char *key) {
+	json_object *v;
+	if (!o || !json_object_object_get_ex(o, key, &v)) return "";
+	const char *s = json_object_get_string(v);
+	return s ? s : "";
+}
+
+void PsnRemote::load() {
+	FILE *f = fopen(dataPath().c_str(), "rb");
+	if (!f) return;
+	std::vector<BYTE> blob;
+	BYTE buf[4096];
+	size_t n;
+	while ((n = fread(buf, 1, sizeof(buf), f)) > 0) blob.insert(blob.end(), buf, buf + n);
+	fclose(f);
+	DATA_BLOB in{DWORD(blob.size()), blob.data()}, out{};
+	if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, 0, &out)) return;
+	std::string text((const char *)out.pbData, out.cbData);
+	LocalFree(out.pbData);
+	json_object *root = json_tokener_parse(text.c_str());
+	if (!root || !json_object_is_type(root, json_type_object)) { if (root) json_object_put(root); return; }
+	std::lock_guard<std::mutex> g(lock);
+	access = jstr(root, "access");
+	refresh = jstr(root, "refresh");
+	account = jstr(root, "account");
+	json_object *v;
+	expires = json_object_object_get_ex(root, "expires", &v) ? json_object_get_double(v) : 0;
+	json_object_put(root);
+}
+
+void PsnRemote::save() {
+	if (refresh.empty()) { DeleteFileA(dataPath().c_str()); return; }
+	json_object *root = json_object_new_object();
+	json_object_object_add(root, "access", json_object_new_string(access.c_str()));
+	json_object_object_add(root, "refresh", json_object_new_string(refresh.c_str()));
+	json_object_object_add(root, "account", json_object_new_string(account.c_str()));
+	json_object_object_add(root, "expires", json_object_new_double(expires));
+	std::string text = json_object_to_json_string(root);
+	json_object_put(root);
+	DATA_BLOB in{DWORD(text.size()), (BYTE *)text.data()}, out{};
+	if (!CryptProtectData(&in, L"LANPlay PSN Remote Play", nullptr, nullptr, nullptr, 0, &out)) return;
+	FILE *f = fopen(dataPath().c_str(), "wb");
+	if (f) { fwrite(out.pbData, 1, out.cbData, f); fclose(f); }
+	LocalFree(out.pbData);
+}
+
+bool PsnRemote::connected() {
+	std::lock_guard<std::mutex> g(lock);
+	return !refresh.empty();
+}
+
+std::string PsnRemote::accountID() {
+	std::lock_guard<std::mutex> g(lock);
+	return account;
+}
+
+void PsnRemote::disconnect() {
+	std::lock_guard<std::mutex> g(lock);
+	access.clear();
+	refresh.clear();
+	expires = 0;
+	duids.clear();
+	save();
+}
+
+static bool tokenRequest(const std::string &form, std::string &access, std::string &refresh, double &expires) {
+	HttpResponse r = httpPost(kTokenURL, form, {basicAuth(), "Content-Type: application/x-www-form-urlencoded"});
+	json_object *root = json_tokener_parse(r.body.c_str());
+	std::string a = jstr(root, "access_token");
+	if (a.empty()) { if (root) json_object_put(root); return false; }
+	access = a;
+	std::string rf = jstr(root, "refresh_token");
+	if (!rf.empty()) refresh = rf;
+	json_object *v;
+	expires = double(time(nullptr)) + (json_object_object_get_ex(root, "expires_in", &v) ? json_object_get_double(v) : 3600);
+	json_object_put(root);
+	return true;
+}
+
+std::string PsnRemote::connect(const std::string &pasted) {
+	std::string npsso = Psn::npssoValue(pasted);
+	if (npsso.empty()) return "Isso não parece um npsso.";
+	std::string url = std::string("https://ca.account.sony.com/api/authz/v3/oauth/authorize?access_type=offline&client_id=")
+	                  + kClientID + "&redirect_uri=" + urlEncode(kRedirect) + "&response_type=code&scope=" + urlEncode(kScope);
+	HttpResponse r = httpGet(url, {"Cookie: npsso=" + npsso});
+	size_t at = r.location.find("code=");
+	if (at == std::string::npos) return "A PSN não aceitou o npsso para o Remote Play.";
+	std::string code = r.location.substr(at + 5);
+	code = code.substr(0, code.find('&'));
+	std::string a, rf;
+	double exp;
+	if (!tokenRequest("grant_type=authorization_code&code=" + urlEncode(code) + "&scope=" + urlEncode(kScope)
+	                  + "&redirect_uri=" + urlEncode(kRedirect), a, rf, exp))
+		return "A PSN não devolveu o acesso do Remote Play.";
+	// The token's own info has the account's user id: the 8-byte account ID pairing needs.
+	std::string id;
+	HttpResponse info = httpGet(std::string(kTokenURL) + "/" + a, {basicAuth()});
+	json_object *root = json_tokener_parse(info.body.c_str());
+	std::string user = jstr(root, "user_id");
+	if (root) json_object_put(root);
+	if (!user.empty()) {
+		uint64_t v = strtoull(user.c_str(), nullptr, 10);
+		uint8_t bytes[8];
+		for (int i = 0; i < 8; i++) bytes[i] = uint8_t(v >> (8 * i)); // little-endian, like the Mac
+		id = base64Encode(bytes, 8);
+	}
+	std::lock_guard<std::mutex> g(lock);
+	access = a;
+	refresh = rf;
+	expires = exp;
+	account = id;
+	save();
+	SDL_Log("PSN conectada (Remote Play pela internet)");
+	return "";
+}
+
+std::string PsnRemote::validToken() {
+	std::string a, rf;
+	double exp;
+	{
+		std::lock_guard<std::mutex> g(lock);
+		a = access; rf = refresh; exp = expires;
+	}
+	if (rf.empty()) return "";
+	if (!a.empty() && exp - double(time(nullptr)) > 300) return a;
+	std::string before = rf;
+	if (!tokenRequest("grant_type=refresh_token&refresh_token=" + urlEncode(rf) + "&scope=" + urlEncode(kScope)
+	                  + "&redirect_uri=" + urlEncode(kRedirect), a, rf, exp))
+		return "";
+	std::lock_guard<std::mutex> g(lock);
+	if (refresh != before) return ""; // disconnected meanwhile
+	access = a; refresh = rf; expires = exp;
+	save();
+	return a;
+}
+
+bool PsnRemote::deviceID(const Console &console, const std::string &token, uint8_t out[32], std::string &error) {
+	{
+		std::lock_guard<std::mutex> g(lock);
+		auto known = duids.find(console.nickname);
+		if (known != duids.end()) { std::memcpy(out, known->second.data(), 32); return true; }
+	}
+	LPPsnDevice devices[16];
+	int n = lp_psn_list_devices(token.c_str(), console.ps5, devices, 16);
+	if (n < 0) { error = "Não foi possível listar os consoles da conta PSN."; return false; }
+	const LPPsnDevice *match = nullptr;
+	int usable = 0;
+	const LPPsnDevice *only = nullptr;
+	for (int i = 0; i < n; i++) {
+		if (!devices[i].remote_play_enabled) continue;
+		usable++;
+		only = &devices[i];
+		if (SDL_strcasecmp(devices[i].name, console.nickname.c_str()) == 0) match = &devices[i];
+	}
+	if (!match && usable == 1) match = only;
+	if (!match) {
+		error = usable ? "A conta PSN tem mais de um console e nenhum se chama " + console.nickname + "."
+		               : "O console não aparece na conta PSN com o Uso remoto ligado.";
+		return false;
+	}
+	std::memcpy(out, match->duid, 32);
+	std::lock_guard<std::mutex> g(lock);
+	duids[console.nickname] = std::vector<uint8_t>(match->duid, match->duid + 32);
+	return true;
+}
