@@ -216,6 +216,9 @@ struct App {
 		bool internet = false, controllerOnly = false;
 		std::string host;              // the console must still be the same one (consoles can be removed)
 		double startAt = 0, deadline = 0, readySince = 0, rediscoverAt = 0;
+		// Through PSN: the phone's or the hotel's internet takes a while after waking. A try that
+		// fails before connecting is repeated until this time.
+		double internetUntil = 0;
 	} resume;
 	double lastLoop = 0;
 	// A DualSense paired or cabled to the Ally: preferred over the built-in controls; on USB it also
@@ -559,6 +562,16 @@ static void endStream(bool rest) {
 	// home, try again through PSN; without the PSN login, say how to play from outside.
 	int viaPSN = -1;
 	bool viaPSNOnly = app.controllerOnly;
+	// Back from sleep through PSN and the internet is not up yet: try again in a few seconds.
+	int resumeAgain = -1;
+	if (!app.sessionConnected && app.stream->viaInternet() && !app.stream->starting() && !app.reconnecting
+	    && !app.shuttingDown && nowSeconds() < app.resume.internetUntil && app.sessionIndex >= 0
+	    && app.sessionIndex < int(app.store.consoles.size())) {
+		resumeAgain = app.sessionIndex;
+		SDL_Log("Depois do repouso a conexão pela internet não abriu (%s): tentando de novo", message.c_str());
+	} else {
+		app.resume.internetUntil = 0;
+	}
 	if (!app.sessionConnected && !app.stream->viaInternet() && !app.stream->starting() && !message.empty()
 	    && !app.reconnecting && !app.shuttingDown && app.sessionIndex >= 0 && app.sessionIndex < int(app.store.consoles.size())) {
 		if (app.remote.connected()) {
@@ -636,6 +649,18 @@ static void endStream(bool rest) {
 	if (viaPSN >= 0) {
 		app.notice = "Conectando pela internet (PSN)…";
 		startStream(viaPSN, viaPSNOnly, true);
+		return;
+	}
+	if (resumeAgain >= 0) {
+		auto &r = app.resume;
+		r.index = resumeAgain;
+		r.host = app.store.consoles[resumeAgain].host;
+		r.internet = true;
+		r.controllerOnly = viaPSNOnly;
+		r.startAt = nowSeconds() + 5;
+		r.deadline = r.internetUntil;
+		app.notice = "Esperando a internet voltar para reconectar a " + app.store.consoles[resumeAgain].nickname + "…";
+		startDiscovery();
 		return;
 	}
 	startDiscovery();
@@ -2621,7 +2646,12 @@ static void updateResume() {
 	if (now < r.startAt) return;
 	int index = r.index;
 	bool only = r.controllerOnly;
-	if (r.internet) { r.index = -1; startStream(index, only, true); return; }
+	if (r.internet) {
+		r.internetUntil = r.deadline;
+		r.index = -1;
+		startStream(index, only, true);
+		return;
+	}
 	if (now > r.rediscoverAt) { // the discovery socket may predate the Wi-Fi coming back
 		stopDiscovery();
 		startDiscovery();
@@ -2728,6 +2758,7 @@ static void streamOverlay() {
 		if (st.viaInternet()) ImGui::TextDisabled("Abrir o caminho pela PSN leva alguns segundos.");
 		if (bigButton("Desistir")) {
 			SDL_Log("Conexão cancelada em \"Desistir\"");
+			app.resume.internetUntil = 0; // giving up also stops the retries after sleep
 			app.leaveDialog = false, endStream(false);
 		}
 		ImGui::End();
