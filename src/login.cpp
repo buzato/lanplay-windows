@@ -6,6 +6,8 @@
 #include <objbase.h>
 #include "WebView2.h"
 
+#include <cwchar>
+#include <random>
 #include <string>
 
 namespace {
@@ -32,6 +34,17 @@ const wchar_t *kRemotePlay =
 	L"%20sessionManager%3AremotePlaySession.system.update"
 	L"&request_locale=pt_BR&ui=pr&service_logo=ps&layout_type=popup&smcid=remoteplay&PlatformPrivacyWs1=minimal";
 const wchar_t *kRemoteRedirect = L"https://remoteplay.dl.playstation.net/remoteplay/redirect";
+
+/// A client device id for the authorize page, like chiaki-ng's psnLoginUrl
+/// (chiaki_holepunch_generate_client_device_uid): without it the token reads the push server's
+/// address, but the push-notification WebSocket answers 403 and internet play cannot start.
+std::wstring clientDuid() {
+	std::random_device random;
+	wchar_t out[64] = L"0000000700410080";
+	size_t at = wcslen(out);
+	for (int i = 0; i < 16; i++) at += swprintf(out + at, 64 - at, L"%02x", unsigned(random() & 0xff));
+	return out;
+}
 
 /// A COM callback from a lambda. QueryInterface answers for any IID: WebView2 only asks for the
 /// handler interface it is passing the object as.
@@ -155,7 +168,7 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 			if (current && current->webview && !current->remoteStep) {
 				current->remoteStep = true;
 				SetWindowTextW(hwnd, L"Liberando o Remote Play — LANPlay");
-				current->webview->Navigate(kRemotePlay);
+				current->webview->Navigate((std::wstring(kRemotePlay) + L"&duid=" + clientDuid()).c_str());
 			}
 			return 0;
 	}
