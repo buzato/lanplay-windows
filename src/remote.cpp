@@ -69,7 +69,7 @@ void PsnRemote::load() {
 }
 
 void PsnRemote::save() {
-	if (refresh.empty()) { DeleteFileA(dataPath().c_str()); return; }
+	if (refresh.empty() && access.empty()) { DeleteFileA(dataPath().c_str()); return; }
 	json_object *root = json_object_new_object();
 	json_object_object_add(root, "access", json_object_new_string(access.c_str()));
 	json_object_object_add(root, "refresh", json_object_new_string(refresh.c_str()));
@@ -86,7 +86,7 @@ void PsnRemote::save() {
 
 bool PsnRemote::connected() {
 	std::lock_guard<std::mutex> g(lock);
-	return !refresh.empty();
+	return !refresh.empty() || (!access.empty() && expires > double(time(nullptr)));
 }
 
 std::string PsnRemote::accountID() {
@@ -103,11 +103,30 @@ void PsnRemote::disconnect() {
 	save();
 }
 
+/// What a redirect says, without its code or any token: "my.account.sony.com/sonyacct/signin/" or an error.
+static std::string describeRedirect(const std::string &location) {
+	if (location.empty()) return "sem redirecionamento";
+	size_t err = location.find("error=");
+	if (err != std::string::npos) {
+		std::string e = location.substr(err + 6);
+		return "erro " + e.substr(0, e.find('&'));
+	}
+	std::string place = location.substr(0, location.find('?'));
+	size_t scheme = place.find("://");
+	return "foi para " + (scheme == std::string::npos ? place : place.substr(scheme + 3));
+}
+
 static bool tokenRequest(const std::string &form, std::string &access, std::string &refresh, double &expires) {
 	HttpResponse r = httpPost(kTokenURL, form, {basicAuth(), "Content-Type: application/x-www-form-urlencoded"});
 	json_object *root = json_tokener_parse(r.body.c_str());
 	std::string a = jstr(root, "access_token");
-	if (a.empty()) { if (root) json_object_put(root); return false; }
+	if (a.empty()) {
+		// Only Sony's error fields, never the body: it could carry a token.
+		SDL_Log("PSN (internet): token recusado, HTTP %ld %s %s %s", r.status, r.error.c_str(), jstr(root, "error").c_str(),
+		        jstr(root, "error_description").c_str());
+		if (root) json_object_put(root);
+		return false;
+	}
 	access = a;
 	std::string rf = jstr(root, "refresh_token");
 	if (!rf.empty()) refresh = rf;
@@ -123,15 +142,20 @@ std::string PsnRemote::connect(const std::string &pasted) {
 	std::string url = std::string("https://ca.account.sony.com/api/authz/v3/oauth/authorize?access_type=offline&client_id=")
 	                  + kClientID + "&redirect_uri=" + urlEncode(kRedirect) + "&response_type=code&scope=" + urlEncode(kScope);
 	HttpResponse r = httpGet(url, {"Cookie: npsso=" + npsso});
-	size_t at = r.location.find("code=");
-	if (at == std::string::npos) return "A PSN não aceitou o npsso para o Remote Play.";
+	size_t at = r.location.find("?code=");
+	if (at == std::string::npos) at = r.location.find("&code=");
+	if (at == std::string::npos) {
+		SDL_Log("PSN (internet): autorização sem código, HTTP %ld %s, %s", r.status, r.error.c_str(), describeRedirect(r.location).c_str());
+		return "A PSN não liberou o Remote Play para esta conta (" + describeRedirect(r.location) + ").";
+	}
+	at += 1;
 	std::string code = r.location.substr(at + 5);
 	code = code.substr(0, code.find('&'));
 	std::string a, rf;
 	double exp;
 	if (!tokenRequest("grant_type=authorization_code&code=" + urlEncode(code) + "&scope=" + urlEncode(kScope)
 	                  + "&redirect_uri=" + urlEncode(kRedirect), a, rf, exp))
-		return "A PSN não devolveu o acesso do Remote Play.";
+		return "A PSN não devolveu o acesso do Remote Play (veja o log).";
 	// The token's own info has the account's user id: the 8-byte account ID pairing needs.
 	std::string id;
 	HttpResponse info = httpGet(std::string(kTokenURL) + "/" + a, {basicAuth()});
@@ -150,7 +174,8 @@ std::string PsnRemote::connect(const std::string &pasted) {
 	expires = exp;
 	account = id;
 	save();
-	SDL_Log("PSN conectada (Remote Play pela internet)");
+	SDL_Log("PSN conectada (Remote Play pela internet)%s%s", rf.empty() ? ", sem token de renovação" : "",
+	        id.empty() ? ", sem ID da conta" : "");
 	return "";
 }
 
@@ -161,7 +186,7 @@ std::string PsnRemote::validToken() {
 		std::lock_guard<std::mutex> g(lock);
 		a = access; rf = refresh; exp = expires;
 	}
-	if (rf.empty()) return "";
+	if (rf.empty()) return !a.empty() && exp > double(time(nullptr)) ? a : ""; // no refresh token: until it expires
 	if (!a.empty() && exp - double(time(nullptr)) > 300) return a;
 	std::string before = rf;
 	if (!tokenRequest("grant_type=refresh_token&refresh_token=" + urlEncode(rf) + "&scope=" + urlEncode(kScope)
