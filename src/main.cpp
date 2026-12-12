@@ -26,6 +26,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -60,7 +61,9 @@ static void writeLog(void *, int, SDL_LogPriority, const char *message) {
 	SDL_GetCurrentTime(&t);
 	SDL_DateTime d;
 	SDL_TimeToDateTime(t, &d, true);
-	fprintf(logFile, "%02d:%02d:%02d.%03d %s\n", d.hour, d.minute, d.second, d.nanosecond / 1000000, message);
+	// The process id: two LANPlay running at once (they share this file) show up as two numbers.
+	fprintf(logFile, "%02d:%02d:%02d.%03d [%lu] %s\n", d.hour, d.minute, d.second, d.nanosecond / 1000000,
+	        (unsigned long)GetCurrentProcessId(), message);
 	fflush(logFile);
 }
 
@@ -1992,6 +1995,8 @@ static void settingsScreen() {
 							std::string a = app.psn.connect(npsso);
 							std::string b = app.remote.connect(npsso);
 							app.psnMessage = a.empty() && b.empty() ? "Conectada." : !a.empty() ? a : b;
+							SDL_Log("Login PSN: jogo aberto %s, jogar pela internet %s", app.psn.connected() ? "conectado" : "desligado",
+							        app.remote.connected() ? "conectado" : "desligado");
 							app.psnBusy = false;
 						});
 					});
@@ -3212,6 +3217,22 @@ int main(int argc, char **argv) {
 		installCrashHandler(&logFile, folder);
 	}
 	SDL_Log("LANPlay %s (build %d)", LP_VERSION, LP_BUILD);
+	{
+		// Other LANPlay.exe running now (there should be none: the second start hands over and quits).
+		int others = 0;
+		HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+		if (snap != INVALID_HANDLE_VALUE) {
+			PROCESSENTRY32W pe{};
+			pe.dwSize = sizeof(pe);
+			for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe))
+				if (_wcsicmp(pe.szExeFile, L"LANPlay.exe") == 0 && pe.th32ProcessID != GetCurrentProcessId()) {
+					others++;
+					SDL_Log("Outro LANPlay aberto: processo %lu", (unsigned long)pe.th32ProcessID);
+				}
+			CloseHandle(snap);
+		}
+		if (!others) SDL_Log("Nenhum outro LANPlay aberto");
+	}
 	curl_global_init(CURL_GLOBAL_DEFAULT);
 	// An update downloaded last time is swapped in before anything else (the new one relaunches).
 	if (Updater::startup()) { if (logFile) fclose(logFile); return 0; }
