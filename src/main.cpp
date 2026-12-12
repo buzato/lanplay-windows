@@ -151,6 +151,8 @@ struct App {
 	NetworkProbe network;
 	int sessionIndex = -1;
 	bool controllerOnly = false;
+	bool sessionConnected = false; // the console answered and the session started (not just tried)
+	bool shuttingDown = false;
 	double sessionStart = 0, sumRtt = 0, sumLocal = 0, sumMbps = 0;
 	int statSamples = 0, localSamples = 0;
 	char npsso[128] = "";
@@ -247,7 +249,11 @@ static void stopDiscovery() {
 static bool findHost(const Console &c, LPDiscoveredHost &out) {
 	std::lock_guard<std::mutex> g(app.foundLock);
 	for (auto &h : app.found) {
-		if ((!c.macHex.empty() && SDL_strcasecmp(h.host_id, c.macHex.c_str()) == 0) || c.host == h.host_addr) {
+		// With both MACs known only the MAC counts: on another network (a friend's house, a hotel) a
+		// different console can answer from the same address, e.g. 192.168.1.198.
+		bool sameMac = !c.macHex.empty() && SDL_strcasecmp(h.host_id, c.macHex.c_str()) == 0;
+		bool macKnown = !c.macHex.empty() && h.host_id[0];
+		if (sameMac || (!macKnown && c.host == h.host_addr)) {
 			out = h;
 			return true;
 		}
@@ -457,6 +463,7 @@ static void startStream(int index, bool controllerOnly = false, bool internet = 
 	app.psn.setActive(false);
 	app.resume.index = -1;
 	app.store.sessionsPlayed++; // saved with the session's other changes
+	app.sessionConnected = false;
 	const GameProfile *profile = app.store.profileFor(app.sessionTitle, app.sessionGame);
 	std::string netNote;
 	Settings settings = sessionSettings(index, internet, controllerOnly, profile, &netNote);
@@ -545,6 +552,21 @@ static void endStream(bool rest) {
 	if (!app.stream) return;
 	if (!app.reconnecting && app.launcher.active && app.launcher.standbyOnExit && app.launcher.streamed) rest = true; // --on-stream-exit=standby
 	std::string message = app.stream->message();
+	// A local session that never connected (the console did not answer on this network): away from
+	// home, try again through PSN; without the PSN login, say how to play from outside.
+	int viaPSN = -1;
+	bool viaPSNOnly = app.controllerOnly;
+	if (!app.sessionConnected && !app.stream->viaInternet() && !app.stream->starting() && !message.empty()
+	    && !app.reconnecting && !app.shuttingDown && app.sessionIndex >= 0 && app.sessionIndex < int(app.store.consoles.size())) {
+		if (app.remote.connected()) {
+			viaPSN = app.sessionIndex;
+			SDL_Log("A rede local não respondeu (%s): tentando pela internet (PSN)", message.c_str());
+		} else {
+			SDL_Log("A rede local não respondeu (%s) e a PSN para jogar pela internet está desligada", message.c_str());
+			message = "O console não respondeu nesta rede. Para jogar fora de casa, entre na PSN em Configurações "
+			          "(\"Jogar pela internet\" precisa ficar conectado).";
+		}
+	}
 	if (app.sessionIndex >= 0 && app.sessionIndex < int(app.store.consoles.size())) {
 		const Console &c = app.store.consoles[app.sessionIndex];
 		SessionRecord r;
@@ -608,6 +630,11 @@ static void endStream(bool rest) {
 	app.notice = message.empty() ? "Sessão encerrada." : message;
 	SDL_SetRenderVSync(app.renderer, 1); // menus: no need to spin
 	SDL_ShowCursor();
+	if (viaPSN >= 0) {
+		app.notice = "Conectando pela internet (PSN)…";
+		startStream(viaPSN, viaPSNOnly, true);
+		return;
+	}
 	startDiscovery();
 	if (app.launcher.active && !app.reconnecting) finishLauncher(app.launcher.streamed ? 0 : 14);
 }
@@ -616,6 +643,9 @@ static void play(int index) {
 	const Console &c = app.store.consoles[index];
 	LPDiscoveredHost h;
 	bool here = findHost(c, h);
+	SDL_Log("Jogar %s: %s nesta rede, PSN para jogar pela internet %s", c.nickname.c_str(),
+	        here ? (std::string("respondeu em ") + h.host_addr).c_str() : "não respondeu",
+	        app.remote.connected() ? "conectada" : "desligada");
 	if (!here && app.remote.connected()) {
 		if (nowSeconds() - app.discoveryStart < 3) {
 			// The console may simply not have answered yet: give the network a moment before PSN.
@@ -2789,6 +2819,7 @@ static void handleStreamEvents() {
 		switch (e.type) {
 			case LP_EVENT_CONNECTED:
 				SDL_Log("Conectado");
+				app.sessionConnected = true;
 				app.launcher.streamed = true;
 				// A console that asked for the login PIN had nobody signed in when the game was asked
 				// for, and started nothing: ask again now (like PXPlay).
@@ -3271,6 +3302,7 @@ int main(int argc, char **argv) {
 	app.psn.load();
 	app.psn.startPresence(app.store.accountIDBase64);
 	app.remote.load();
+	SDL_Log("Jogar pela internet (PSN): %s", app.remote.connected() ? "conectado" : "desligado");
 	reportLastRun();
 	app.tray.create("LANPlay");
 	app.lights.start();
@@ -3453,6 +3485,7 @@ int main(int argc, char **argv) {
 		}
 	}
 
+	app.shuttingDown = true;
 	endStream(false);
 	stopDiscovery();
 	if (app.psnWorker.joinable()) app.psnWorker.join();
