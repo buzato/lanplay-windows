@@ -26,8 +26,10 @@ static const char *kScope = "psn:clientapp referenceDataService:countryConfig.re
                             "sessionManager:remotePlaySession.system.update";
 static const char *kTokenURL = "https://auth.api.sonyentertainmentnetwork.com/2.0/oauth/token";
 // The npsso login gets its code from the v3 authorize, which only the v3 token endpoint accepts
-// (the old one answers invalid_grant); the old one stays as a fallback.
-static const char *kTokenURLs[] = {"https://ca.account.sony.com/api/authz/v3/oauth/token", kTokenURL};
+// (the old one answers invalid_grant). But a v3 token is refused (403) by the push-notification
+// server internet play needs, so the sign-in window gets a code from the 2.0 authorize instead,
+// exchanged at the 2.0 endpoint like chiaki-ng does.
+static const char *kTokenURLv3 = "https://ca.account.sony.com/api/authz/v3/oauth/token";
 
 static std::string basicAuth() {
 	std::string pair = std::string(kClientID) + ":" + kClientSecret;
@@ -67,6 +69,7 @@ void PsnRemote::load() {
 	refresh = jstr(root, "refresh");
 	account = jstr(root, "account");
 	json_object *v;
+	v3 = !json_object_object_get_ex(root, "v3", &v) || json_object_get_boolean(v); // saved before build 27: v3
 	expires = json_object_object_get_ex(root, "expires", &v) ? json_object_get_double(v) : 0;
 	json_object_put(root);
 }
@@ -78,6 +81,7 @@ void PsnRemote::save() {
 	json_object_object_add(root, "refresh", json_object_new_string(refresh.c_str()));
 	json_object_object_add(root, "account", json_object_new_string(account.c_str()));
 	json_object_object_add(root, "expires", json_object_new_double(expires));
+	json_object_object_add(root, "v3", json_object_new_boolean(v3));
 	std::string text = json_object_to_json_string(root);
 	json_object_put(root);
 	DATA_BLOB in{DWORD(text.size()), (BYTE *)text.data()}, out{};
@@ -140,10 +144,9 @@ static bool tokenRequestAt(const char *url, const std::string &form, std::string
 	return true;
 }
 
-static bool tokenRequest(const std::string &form, std::string &access, std::string &refresh, double &expires) {
-	for (const char *url : kTokenURLs)
-		if (tokenRequestAt(url, form, access, refresh, expires)) return true;
-	return false;
+static bool tokenRequest(const std::string &form, bool viaV3, std::string &access, std::string &refresh, double &expires) {
+	const char *first = viaV3 ? kTokenURLv3 : kTokenURL, *second = viaV3 ? kTokenURL : kTokenURLv3;
+	return tokenRequestAt(first, form, access, refresh, expires) || tokenRequestAt(second, form, access, refresh, expires);
 }
 
 std::string PsnRemote::connect(const std::string &pasted) {
@@ -161,10 +164,19 @@ std::string PsnRemote::connect(const std::string &pasted) {
 	at += 1;
 	std::string code = r.location.substr(at + 5);
 	code = code.substr(0, code.find('&'));
+	return finishLogin(code, true);
+}
+
+std::string PsnRemote::connectWithCode(const std::string &code) {
+	if (code.empty()) return "A PSN não devolveu o código do Remote Play.";
+	return finishLogin(code, false);
+}
+
+std::string PsnRemote::finishLogin(const std::string &code, bool viaV3) {
 	std::string a, rf;
 	double exp;
 	if (!tokenRequest("grant_type=authorization_code&code=" + urlEncode(code) + "&scope=" + urlEncode(kScope)
-	                  + "&redirect_uri=" + urlEncode(kRedirect), a, rf, exp))
+	                  + "&redirect_uri=" + urlEncode(kRedirect), viaV3, a, rf, exp))
 		return "A PSN não devolveu o acesso do Remote Play (veja o log).";
 	// The token's own info has the account's user id: the 8-byte account ID pairing needs.
 	std::string id;
@@ -183,24 +195,26 @@ std::string PsnRemote::connect(const std::string &pasted) {
 	refresh = rf;
 	expires = exp;
 	account = id;
+	v3 = viaV3;
 	save();
-	SDL_Log("PSN conectada (Remote Play pela internet)%s%s", rf.empty() ? ", sem token de renovação" : "",
-	        id.empty() ? ", sem ID da conta" : "");
+	SDL_Log("PSN conectada (Remote Play pela internet, login %s)%s%s", viaV3 ? "v3 pelo npsso" : "2.0 do Remote Play",
+	        rf.empty() ? ", sem token de renovação" : "", id.empty() ? ", sem ID da conta" : "");
 	return "";
 }
 
 std::string PsnRemote::validToken() {
 	std::string a, rf;
 	double exp;
+	bool viaV3;
 	{
 		std::lock_guard<std::mutex> g(lock);
-		a = access; rf = refresh; exp = expires;
+		a = access; rf = refresh; exp = expires; viaV3 = v3;
 	}
 	if (rf.empty()) return !a.empty() && exp > double(time(nullptr)) ? a : ""; // no refresh token: until it expires
 	if (!a.empty() && exp - double(time(nullptr)) > 300) return a;
 	std::string before = rf;
 	if (!tokenRequest("grant_type=refresh_token&refresh_token=" + urlEncode(rf) + "&scope=" + urlEncode(kScope)
-	                  + "&redirect_uri=" + urlEncode(kRedirect), a, rf, exp))
+	                  + "&redirect_uri=" + urlEncode(kRedirect), viaV3, a, rf, exp))
 		return "";
 	std::lock_guard<std::mutex> g(lock);
 	if (refresh != before) return ""; // disconnected meanwhile

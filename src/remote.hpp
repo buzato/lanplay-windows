@@ -17,6 +17,9 @@ public:
 	bool connected();
 	/// Blocking (network). Returns an error message, empty on success.
 	std::string connect(const std::string &pastedNpsso);
+	/// Blocking: finishes the login with the code from the Remote Play app's own sign-in (the 2.0
+	/// authorize page, as chiaki-ng): the only token PSN's push-notification server accepts.
+	std::string connectWithCode(const std::string &code);
 	void disconnect();
 	/// The account ID (8 bytes, base64) the login reported; empty when unknown.
 	std::string accountID();
@@ -28,8 +31,10 @@ public:
 
 private:
 	void save(); // caller holds `lock`
+	std::string finishLogin(const std::string &code, bool viaV3);
 	std::mutex lock;
 	std::string access, refresh, account;
 	double expires = 0;
+	bool v3 = false; // the tokens came from the v3 (npsso) login: refreshed there first
 	std::map<std::string, std::vector<uint8_t>> duids; // by nickname, for this run
 };

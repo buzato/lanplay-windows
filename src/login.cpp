@@ -22,6 +22,17 @@ const wchar_t *kSignIn =
 	L"&scope=psn%3Amobile.v2.core%20psn%3Aclientapp&service_entity=urn%3Aservice-entity%3Apsn"
 	L"&smcid=psapp%3Asignin&prompt=login";
 
+// Then the Remote Play app's own authorize page (as chiaki-ng), already signed in: it redirects to
+// kRemoteRedirect with the code. No prompt=always, so the Sony session just made is reused.
+const wchar_t *kRemotePlay =
+	L"https://auth.api.sonyentertainmentnetwork.com/2.0/oauth/authorize?service_entity=urn%3Aservice-entity%3Apsn"
+	L"&response_type=code&client_id=ba495a24-818c-472b-b12d-ff231c1b5745"
+	L"&redirect_uri=https%3A%2F%2Fremoteplay.dl.playstation.net%2Fremoteplay%2Fredirect"
+	L"&scope=psn%3Aclientapp%20referenceDataService%3AcountryConfig.read%20pushNotification%3AwebSocket.desktop.connect"
+	L"%20sessionManager%3AremotePlaySession.system.update"
+	L"&request_locale=pt_BR&ui=pr&service_logo=ps&layout_type=popup&smcid=remoteplay&PlatformPrivacyWs1=minimal";
+const wchar_t *kRemoteRedirect = L"https://remoteplay.dl.playstation.net/remoteplay/redirect";
+
 /// A COM callback from a lambda. QueryInterface answers for any IID: WebView2 only asks for the
 /// handler interface it is passing the object as.
 template <typename Interface, typename... Args> class Callback : public Interface {
@@ -52,10 +63,12 @@ struct State {
 	HWND window = nullptr;
 	ICoreWebView2Controller *controller = nullptr;
 	ICoreWebView2 *webview = nullptr;
-	std::function<void(const std::string &, const std::string &)> done;
+	std::function<void(const std::string &, const std::string &, const std::string &)> done;
 	bool finished = false;
 	bool checking = false;
-	std::string npsso;   // found: finished from the window's own message, not inside a WebView2 callback
+	bool remoteStep = false; // the npsso is in: now on the Remote Play authorize page
+	std::string npsso;   // found: the next step starts from the window's own message, not inside a WebView2 callback
+	std::string code;    // the Remote Play code
 };
 State *current = nullptr;
 
@@ -67,7 +80,8 @@ std::string narrow(const wchar_t *w) {
 	return s;
 }
 
-void finish(const std::string &npsso, const std::string &error) {
+// By value: callers pass fields of the State this deletes.
+void finish(std::string npsso, std::string code, std::string error) {
 	State *s = current;
 	if (!s || s->finished) return;
 	s->finished = true;
@@ -77,7 +91,7 @@ void finish(const std::string &npsso, const std::string &error) {
 	if (s->window) { HWND w = s->window; s->window = nullptr; DestroyWindow(w); }
 	current = nullptr;
 	delete s;
-	if (done) done(npsso, error);
+	if (done) done(npsso, code, error);
 }
 
 /// After each page: is the npsso cookie there yet (the person finished signing in)?
@@ -110,7 +124,7 @@ void checkCookie() {
 				if (n == "npsso" && v.size() >= 32 && current->npsso.empty()) {
 					SDL_Log("Login PSN: sessão da Sony recebida");
 					current->npsso = v;
-					PostMessageW(current->window, WM_APP + 1, 0, 0);
+					PostMessageW(current->window, WM_APP + 2, 0, 0);
 					return S_OK;
 				}
 			}
@@ -128,11 +142,21 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 				current->controller->put_Bounds(r);
 			}
 			return 0;
-		case WM_CLOSE:
-			finish("", "");
+		case WM_CLOSE: // closed after the first step: presence still works, internet play does not
+			if (current) {
+				if (!current->npsso.empty() && current->code.empty()) SDL_Log("Login PSN: janela fechada antes de liberar o Remote Play");
+				finish(current->npsso, current->code, "");
+			}
 			return 0;
 		case WM_APP + 1:
-			if (current) finish(current->npsso, "");
+			if (current) finish(current->npsso, current->code, "");
+			return 0;
+		case WM_APP + 2: // signed in: now ask for the Remote Play code with the same session
+			if (current && current->webview && !current->remoteStep) {
+				current->remoteStep = true;
+				SetWindowTextW(hwnd, L"Liberando o Remote Play — LANPlay");
+				current->webview->Navigate(kRemotePlay);
+			}
 			return 0;
 	}
 	return DefWindowProcW(hwnd, msg, wp, lp);
@@ -145,14 +169,14 @@ using CreateEnvironment = HRESULT(STDAPICALLTYPE *)(PCWSTR, PCWSTR, ICoreWebView
 
 bool LoginWindow::isOpen() { return current != nullptr; }
 
-void LoginWindow::close() { finish("", ""); }
+void LoginWindow::close() { finish("", "", ""); }
 
-bool LoginWindow::open(void *owner, std::function<void(const std::string &, const std::string &)> done) {
+bool LoginWindow::open(void *owner, std::function<void(const std::string &, const std::string &, const std::string &)> done) {
 	if (current) return true;
 	// WebView2Loader.dll ships next to LANPlay.exe; the WebView2 runtime itself comes with Windows 11.
 	HMODULE loader = LoadLibraryW(L"WebView2Loader.dll");
 	auto create = loader ? (CreateEnvironment)(void *)GetProcAddress(loader, "CreateCoreWebView2EnvironmentWithOptions") : nullptr;
-	if (!create) { done("", "O WebView2Loader.dll não está junto do LANPlay."); return false; }
+	if (!create) { done("", "", "O WebView2Loader.dll não está junto do LANPlay."); return false; }
 	CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED); // the UI thread; harmless if already initialized
 
 	HINSTANCE inst = GetModuleHandleW(nullptr);
@@ -175,7 +199,7 @@ bool LoginWindow::open(void *owner, std::function<void(const std::string &, cons
 	HWND hwnd = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, L"Entrar na PSN — LANPlay", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
 	                            area.left + ((area.right - area.left) - w) / 2, area.top + ((area.bottom - area.top) - h) / 2, w, h,
 	                            parent, nullptr, inst, nullptr);
-	if (!hwnd) { done("", "Não foi possível abrir a janela de login."); return false; }
+	if (!hwnd) { done("", "", "Não foi possível abrir a janela de login."); return false; }
 	current = new State;
 	current->window = hwnd;
 	current->done = std::move(done);
@@ -189,11 +213,11 @@ bool LoginWindow::open(void *owner, std::function<void(const std::string &, cons
 		make<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, HRESULT, ICoreWebView2Environment *>(
 			[hwnd](HRESULT result, ICoreWebView2Environment *env) -> HRESULT {
 				if (!current || current->window != hwnd) return S_OK;
-				if (FAILED(result) || !env) { finish("", "O WebView2 não está instalado neste Windows."); return S_OK; }
+				if (FAILED(result) || !env) { finish("", "", "O WebView2 não está instalado neste Windows."); return S_OK; }
 				env->CreateCoreWebView2Controller(hwnd, make<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, HRESULT, ICoreWebView2Controller *>(
 					[hwnd](HRESULT result, ICoreWebView2Controller *controller) -> HRESULT {
 						if (!current || current->window != hwnd) return S_OK;
-						if (FAILED(result) || !controller) { finish("", "Não foi possível iniciar o WebView2."); return S_OK; }
+						if (FAILED(result) || !controller) { finish("", "", "Não foi possível iniciar o WebView2."); return S_OK; }
 						controller->AddRef();
 						current->controller = controller;
 						controller->get_CoreWebView2(&current->webview);
@@ -201,7 +225,7 @@ bool LoginWindow::open(void *owner, std::function<void(const std::string &, cons
 						GetClientRect(hwnd, &r);
 						controller->put_Bounds(r);
 						ICoreWebView2 *web = current->webview;
-						if (!web) { finish("", "Não foi possível iniciar o WebView2."); return S_OK; }
+						if (!web) { finish("", "", "Não foi possível iniciar o WebView2."); return S_OK; }
 						// Start signed out, so any account can be chosen.
 						ICoreWebView2_2 *two = nullptr;
 						if (SUCCEEDED(web->QueryInterface(IID_WebView2_2, (void **)&two)) && two) {
@@ -213,7 +237,10 @@ bool LoginWindow::open(void *owner, std::function<void(const std::string &, cons
 						EventRegistrationToken token;
 						web->add_NavigationCompleted(make<ICoreWebView2NavigationCompletedEventHandler, ICoreWebView2 *,
 						                                  ICoreWebView2NavigationCompletedEventArgs *>(
-							[](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *) -> HRESULT { checkCookie(); return S_OK; }), &token);
+							[](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *) -> HRESULT {
+								if (current && !current->remoteStep) checkCookie();
+								return S_OK;
+							}), &token);
 						// The redirect to the PlayStation app's scheme ends the sign-in: never leave the page for it.
 						web->add_NavigationStarting(make<ICoreWebView2NavigationStartingEventHandler, ICoreWebView2 *,
 						                                 ICoreWebView2NavigationStartingEventArgs *>(
@@ -221,8 +248,25 @@ bool LoginWindow::open(void *owner, std::function<void(const std::string &, cons
 								LPWSTR uri = nullptr;
 								args->get_Uri(&uri);
 								bool ours = uri && wcsncmp(uri, L"com.scee.psxandroid.scecompcall:", 32) == 0;
+								bool remote = uri && wcsncmp(uri, kRemoteRedirect, wcslen(kRemoteRedirect)) == 0;
+								std::string target = remote ? narrow(uri) : "";
 								CoTaskMemFree(uri);
-								if (ours) { args->put_Cancel(TRUE); checkCookie(); }
+								if (ours) { args->put_Cancel(TRUE); if (current && !current->remoteStep) checkCookie(); }
+								if (remote && current) {
+									args->put_Cancel(TRUE);
+									size_t at = target.find("?code=");
+									if (at == std::string::npos) at = target.find("&code=");
+									if (at != std::string::npos) {
+										std::string code = target.substr(at + 6);
+										current->code = code.substr(0, code.find('&'));
+										SDL_Log("Login PSN: Remote Play liberado");
+									} else {
+										size_t err = target.find("error=");
+										std::string e = err == std::string::npos ? "sem código" : target.substr(err + 6);
+										SDL_Log("Login PSN: o Remote Play não foi liberado (%s)", e.substr(0, e.find('&')).c_str());
+									}
+									PostMessageW(current->window, WM_APP + 1, 0, 0);
+								}
 								return S_OK;
 							}), &token);
 						web->Navigate(kSignIn);
@@ -230,6 +274,6 @@ bool LoginWindow::open(void *owner, std::function<void(const std::string &, cons
 					}));
 				return S_OK;
 			}));
-	if (FAILED(hr)) { finish("", "O WebView2 não está instalado neste Windows."); return false; }
+	if (FAILED(hr)) { finish("", "", "O WebView2 não está instalado neste Windows."); return false; }
 	return true;
 }

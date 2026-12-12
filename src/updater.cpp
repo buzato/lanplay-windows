@@ -255,8 +255,9 @@ static bool applyStaged(bool relaunch) {
 		STARTUPINFOW si{};
 		si.cb = sizeof(si);
 		PROCESS_INFORMATION pi{};
-		// "--reiniciado": the new copy waits for this one to quit instead of handing itself over to it.
-		std::wstring cmd = L"\"" + exe + L"\" --reiniciado";
+		// "--reiniciado": the new copy waits for this one to quit instead of handing itself over to it
+		// ("--de": which copy, ended if it gets stuck closing).
+		std::wstring cmd = L"\"" + exe + L"\" --reiniciado --de=" + std::to_wstring(GetCurrentProcessId());
 		if (CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, wide(dir).c_str(), &si, &pi)) {
 			CloseHandle(pi.hThread);
 			CloseHandle(pi.hProcess);

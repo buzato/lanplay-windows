@@ -1985,15 +1985,17 @@ static void settingsScreen() {
 				if (primaryButton(LoginWindow::isOpen() ? "Entrando…" : "Entrar na PSN", S(260))) {
 					void *hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(app.window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
 					if (app.store.settings.fullscreen) SDL_SetWindowFullscreen(app.window, false); // the sign-in window goes on top
-					LoginWindow::open(hwnd, [](const std::string &npsso, const std::string &error) {
+					LoginWindow::open(hwnd, [](const std::string &npsso, const std::string &remoteCode, const std::string &error) {
 						if (app.store.settings.fullscreen) SDL_SetWindowFullscreen(app.window, true);
 						if (npsso.empty()) { app.psnMessage = error; return; }
 						app.psnBusy = true;
 						app.psnMessage.clear();
 						if (app.psnWorker.joinable()) app.psnWorker.join();
-						app.psnWorker = std::thread([npsso] {
+						app.psnWorker = std::thread([npsso, remoteCode] {
 							std::string a = app.psn.connect(npsso);
-							std::string b = app.remote.connect(npsso);
+							// The Remote Play page's code gives the token internet play needs; the npsso
+							// one only when the window was closed before that step.
+							std::string b = remoteCode.empty() ? app.remote.connect(npsso) : app.remote.connectWithCode(remoteCode);
 							app.psnMessage = a.empty() && b.empty() ? "Conectada." : !a.empty() ? a : b;
 							SDL_Log("Login PSN: jogo aberto %s, jogar pela internet %s", app.psn.connected() ? "conectado" : "desligado",
 							        app.remote.connected() ? "conectado" : "desligado");
@@ -3179,6 +3181,22 @@ static void gamepadRemoved(SDL_JoystickID id) {
 
 // MARK: - Main
 
+/// Ends other LANPlay.exe: only `onlyId` when given (the copy that asked for a restart), else all.
+static void endOtherCopies(DWORD onlyId) {
+	HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+	if (snap == INVALID_HANDLE_VALUE) return;
+	PROCESSENTRY32W pe{};
+	pe.dwSize = sizeof(pe);
+	for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+		if (_wcsicmp(pe.szExeFile, L"LANPlay.exe") != 0 || pe.th32ProcessID == GetCurrentProcessId()) continue;
+		if (onlyId && pe.th32ProcessID != onlyId) continue;
+		HANDLE other = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
+		if (other) { TerminateProcess(other, 1); WaitForSingleObject(other, 5000); CloseHandle(other); }
+	}
+	CloseHandle(snap);
+}
+static const char *startupNote = nullptr; // logged once the log file is open
+
 int main(int argc, char **argv) {
 	std::vector<std::string> argList(argv + 1, argv + argc);
 	std::string args;
@@ -3191,16 +3209,51 @@ int main(int argc, char **argv) {
 	bool restarted = args.find("--reiniciado") != std::string::npos;
 	HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\LANPlay.single");
 	if (single && GetLastError() == ERROR_ALREADY_EXISTS) {
-		if (restarted) WaitForSingleObject(single, 10000); // the old copy releases it when it quits
-		else {
+		if (restarted) {
+			// The old copy releases it when it quits. One that does not (stuck closing) asked for this
+			// restart itself ("--de=<its id>"): end only that one, two copies fight over the log, the
+			// tray and the PSN login.
+			DWORD w = WaitForSingleObject(single, 30000);
+			if (w == WAIT_TIMEOUT) {
+				DWORD from = 0;
+				for (auto &a : argList) if (a.rfind("--de=", 0) == 0) from = DWORD(strtoul(a.c_str() + 5, nullptr, 10));
+				if (from) endOtherCopies(from);
+				w = WaitForSingleObject(single, 5000);
+			}
+			if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) startupNote = "a cópia anterior não fechou ao atualizar";
+		} else {
 			// A launcher waits for the process to end: hand over, then wait until that session is over.
 			HANDLE done = launcherStart ? CreateEventW(nullptr, FALSE, FALSE, L"Local\\LANPlay.launcherDone") : nullptr;
-			if (Tray::forwardToRunning(args.empty() ? " " : args)) {
+			// The copy running may still be starting (its tray window comes a moment later) or closing
+			// (then it frees the mutex and this copy simply starts): keep trying for a while.
+			bool handed = false, owned = false;
+			for (ULONGLONG until = GetTickCount64() + 30000; !handed && !owned && GetTickCount64() < until;) {
+				handed = Tray::forwardToRunning(args.empty() ? " " : args);
+				if (!handed) {
+					DWORD w = WaitForSingleObject(single, 150);
+					owned = w == WAIT_OBJECT_0 || w == WAIT_ABANDONED;
+				}
+			}
+			if (handed) {
 				while (done && WaitForSingleObject(done, 1000) == WAIT_TIMEOUT && FindWindowW(L"LANPlayTray", nullptr)) {}
 				if (done) CloseHandle(done);
 				return 0;
 			}
 			if (done) CloseHandle(done);
+			if (!owned) { // never a second copy: the stuck one goes only if the person says so
+				int answer = MessageBoxW(nullptr, L"O LANPlay já está aberto, mas não está respondendo.\n\n"
+				                                  L"Encerrar essa cópia e abrir de novo?", L"LANPlay",
+				                         MB_YESNO | MB_ICONQUESTION | MB_TOPMOST);
+				if (answer != IDYES) return 0;
+				endOtherCopies(0);
+				DWORD w = WaitForSingleObject(single, 5000);
+				if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) {
+					MessageBoxW(nullptr, L"Não foi possível encerrar o outro LANPlay. Feche-o pelo Gerenciador de Tarefas.",
+					            L"LANPlay", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+					return 0;
+				}
+				startupNote = "a cópia anterior travada foi encerrada";
+			}
 		}
 	}
 	SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0"); // closing may keep LANPlay in the tray
@@ -3232,6 +3285,7 @@ int main(int argc, char **argv) {
 			CloseHandle(snap);
 		}
 		if (!others) SDL_Log("Nenhum outro LANPlay aberto");
+		if (startupNote) SDL_Log("Abertura: %s", startupNote);
 	}
 	curl_global_init(CURL_GLOBAL_DEFAULT);
 	// An update downloaded last time is swapped in before anything else (the new one relaunches).
