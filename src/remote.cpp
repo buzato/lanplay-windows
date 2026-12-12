@@ -25,6 +25,9 @@ static const char *kRedirect = "https://remoteplay.dl.playstation.net/remoteplay
 static const char *kScope = "psn:clientapp referenceDataService:countryConfig.read pushNotification:webSocket.desktop.connect "
                             "sessionManager:remotePlaySession.system.update";
 static const char *kTokenURL = "https://auth.api.sonyentertainmentnetwork.com/2.0/oauth/token";
+// The npsso login gets its code from the v3 authorize, which only the v3 token endpoint accepts
+// (the old one answers invalid_grant); the old one stays as a fallback.
+static const char *kTokenURLs[] = {"https://ca.account.sony.com/api/authz/v3/oauth/token", kTokenURL};
 
 static std::string basicAuth() {
 	std::string pair = std::string(kClientID) + ":" + kClientSecret;
@@ -116,13 +119,14 @@ static std::string describeRedirect(const std::string &location) {
 	return "foi para " + (scheme == std::string::npos ? place : place.substr(scheme + 3));
 }
 
-static bool tokenRequest(const std::string &form, std::string &access, std::string &refresh, double &expires) {
-	HttpResponse r = httpPost(kTokenURL, form, {basicAuth(), "Content-Type: application/x-www-form-urlencoded"});
+static bool tokenRequestAt(const char *url, const std::string &form, std::string &access, std::string &refresh, double &expires) {
+	HttpResponse r = httpPost(url, form, {basicAuth(), "Content-Type: application/x-www-form-urlencoded"});
 	json_object *root = json_tokener_parse(r.body.c_str());
 	std::string a = jstr(root, "access_token");
 	if (a.empty()) {
 		// Only Sony's error fields, never the body: it could carry a token.
-		SDL_Log("PSN (internet): token recusado, HTTP %ld %s %s %s", r.status, r.error.c_str(), jstr(root, "error").c_str(),
+		SDL_Log("PSN (internet): token recusado em %s, HTTP %ld %s %s %s", strstr(url, "/v3/") ? "v3" : "2.0", r.status,
+		        r.error.c_str(), jstr(root, "error").c_str(),
 		        jstr(root, "error_description").c_str());
 		if (root) json_object_put(root);
 		return false;
@@ -134,6 +138,12 @@ static bool tokenRequest(const std::string &form, std::string &access, std::stri
 	expires = double(time(nullptr)) + (json_object_object_get_ex(root, "expires_in", &v) ? json_object_get_double(v) : 3600);
 	json_object_put(root);
 	return true;
+}
+
+static bool tokenRequest(const std::string &form, std::string &access, std::string &refresh, double &expires) {
+	for (const char *url : kTokenURLs)
+		if (tokenRequestAt(url, form, access, refresh, expires)) return true;
+	return false;
 }
 
 std::string PsnRemote::connect(const std::string &pasted) {
