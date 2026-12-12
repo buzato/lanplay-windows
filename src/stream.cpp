@@ -47,6 +47,7 @@ void Stream::start(const Console &console, const Settings &settings, const std::
 			if (token.empty()) failure = "A conta PSN do Remote Play não está conectada (Configurações → Conta PSN).";
 			else if (!internet->deviceID(c, token, cfg.psn_duid, failure) && failure.empty()) failure = "Console não encontrado na PSN.";
 			if (!failure.empty()) {
+				SDL_Log("A conexão pela internet não começou: %s", failure.c_str());
 				std::lock_guard<std::mutex> e(eventsLock);
 				endMessage = failure;
 				phaseValue = Ended;
@@ -73,6 +74,7 @@ void Stream::start(const Console &console, const Settings &settings, const std::
 			if (!created) {
 				std::lock_guard<std::mutex> e(eventsLock);
 				if (!abandoned) endMessage = err[0] ? err : "Não foi possível conectar.";
+				SDL_Log("A conexão não começou%s: %s", abandoned ? " (já cancelada)" : "", err[0] ? err : "sem detalhe");
 				phaseValue = Ended;
 			} else {
 				session = created;

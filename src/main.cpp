@@ -2726,7 +2726,10 @@ static void streamOverlay() {
 		ImGui::Begin("connecting", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize);
 		ImGui::Text(st.viaInternet() ? "Conectando pela internet (PSN)…" : "Conectando…");
 		if (st.viaInternet()) ImGui::TextDisabled("Abrir o caminho pela PSN leva alguns segundos.");
-		if (bigButton("Desistir")) app.leaveDialog = false, endStream(false);
+		if (bigButton("Desistir")) {
+			SDL_Log("Conexão cancelada em \"Desistir\"");
+			app.leaveDialog = false, endStream(false);
+		}
 		ImGui::End();
 		return;
 	}
