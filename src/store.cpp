@@ -174,6 +174,12 @@ void Store::load() {
 			if (!p.titleID.empty() || !p.name.empty()) profiles.push_back(p);
 		}
 	}
+	json_object *flist;
+	if (json_object_object_get_ex(root, "favorites", &flist) && json_object_is_type(flist, json_type_array))
+		for (size_t i = 0; i < json_object_array_length(flist); i++) {
+			const char *id = json_object_get_string(json_object_array_get_idx(flist, i));
+			if (id && *id) favorites.push_back(id);
+		}
 	json_object_put(root);
 }
 
@@ -263,6 +269,9 @@ void Store::save() const {
 		json_object_array_add(plist, o);
 	}
 	json_object_object_add(root, "profiles", plist);
+	json_object *flist = json_object_new_array();
+	for (auto &f : favorites) json_object_array_add(flist, json_object_new_string(f.c_str()));
+	json_object_object_add(root, "favorites", flist);
 	json_object_to_file_ext(path().c_str(), root, JSON_C_TO_STRING_PRETTY);
 	json_object_put(root);
 }

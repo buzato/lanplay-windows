@@ -132,7 +132,9 @@ static std::vector<std::string> candidates(const std::string &id, const std::str
 bool GameArt::load(const std::string &id, Decoded &out) {
 	std::string dir = coversDir(), file = dir + id + ".img", miss = dir + id + ".none", bytes;
 	auto decode = [&](const std::string &b) {
-		return decodeImage(b, 600, out.w, out.h, out.rgba) && decodeImage(b, 24, out.bw, out.bh, out.blur);
+		if (!decodeImage(b, 420, out.w, out.h, out.rgba)) return false;
+		out.palette = ui::paletteFrom(out.rgba.data(), out.w, out.h);
+		return true;
 	};
 	if (readAll(file, bytes) && decode(bytes)) return true;
 	std::string hint;
@@ -166,14 +168,14 @@ void GameArt::shutdown() {
 	{ std::lock_guard<std::mutex> g(lock); stop = true; }
 	wake.notify_all();
 	if (worker.joinable()) worker.join();
+	for (auto *list : {&textures, &heroes}) { // while the renderer still exists
+		for (auto &t : *list) if (t.second.texture) SDL_DestroyTexture(t.second.texture);
+		list->clear();
+	}
 }
 
 GameArt::~GameArt() {
 	shutdown();
-	for (auto &t : textures) {
-		if (t.second.cover) SDL_DestroyTexture(t.second.cover);
-		if (t.second.blur) SDL_DestroyTexture(t.second.blur);
-	}
 }
 
 void GameArt::run() {
@@ -182,8 +184,19 @@ void GameArt::run() {
 		std::string id;
 		{
 			std::unique_lock<std::mutex> g(lock);
-			wake.wait(g, [this] { return stop || !queue.empty(); });
+			wake.wait(g, [this] { return stop || !queue.empty() || !heroQueue.empty(); });
 			if (stop) break;
+			if (!heroQueue.empty()) { // the one lighting the screen first
+				id = heroQueue.front();
+				heroQueue.pop_front();
+				g.unlock();
+				Decoded big;
+				std::string bytes;
+				bool ok = readAll(coversDir() + id + ".img", bytes) && decodeImage(bytes, 1100, big.w, big.h, big.rgba);
+				g.lock();
+				if (ok) heroDecoded[id] = std::move(big); // else: the card-sized copy stays
+				continue;
+			}
 			id = queue.front();
 			queue.pop_front();
 		}
@@ -205,29 +218,86 @@ void GameArt::hint(const std::string &titleID, const std::string &url) {
 	if (!textures.count(id)) { requested[id] = true; queue.push_back(id); wake.notify_one(); }
 }
 
-SDL_Texture *GameArt::cover(SDL_Renderer *renderer, const std::string &titleID, SDL_Texture **blurred) {
-	std::string id = normalized(titleID);
-	if (blurred) *blurred = nullptr;
-	if (id.empty()) return nullptr;
-	std::lock_guard<std::mutex> g(lock);
+SDL_Texture *GameArt::upload(SDL_Renderer *renderer, const Decoded &d) {
+	SDL_Texture *t = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, d.w, d.h);
+	if (t) SDL_UpdateTexture(t, nullptr, d.rgba.data(), d.w * 4);
+	return t;
+}
+
+SDL_Texture *GameArt::coverLocked(SDL_Renderer *renderer, const std::string &id) {
 	auto ready = decoded.find(id);
 	if (ready != decoded.end()) {
-		Decoded &d = ready->second;
-		Textures t;
-		t.cover = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, d.w, d.h);
-		if (t.cover) SDL_UpdateTexture(t.cover, nullptr, d.rgba.data(), d.w * 4);
-		t.blur = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, d.bw, d.bh);
-		if (t.blur) { SDL_UpdateTexture(t.blur, nullptr, d.blur.data(), d.bw * 4); SDL_SetTextureScaleMode(t.blur, SDL_SCALEMODE_LINEAR); }
-		textures[id] = t;
+		Texture &t = textures[id];
+		if (t.texture) SDL_DestroyTexture(t.texture);
+		t.texture = upload(renderer, ready->second);
+		palettes[id] = ready->second.palette;
 		decoded.erase(ready);
 	}
 	auto t = textures.find(id);
 	if (t != textures.end()) {
-		if (blurred) *blurred = t->second.blur;
-		return t->second.cover;
+		t->second.used = tick;
+		return t->second.texture;
 	}
 	auto retry = retryAt.find(id);
 	if (retry != retryAt.end() && SDL_GetTicks() > retry->second) { requested[id] = false; retryAt.erase(retry); }
 	if (!requested[id]) { requested[id] = true; queue.push_back(id); wake.notify_one(); }
 	return nullptr;
+}
+
+SDL_Texture *GameArt::cover(SDL_Renderer *renderer, const std::string &titleID) {
+	std::string id = normalized(titleID);
+	if (id.empty()) return nullptr;
+	std::lock_guard<std::mutex> g(lock);
+	return coverLocked(renderer, id);
+}
+
+SDL_Texture *GameArt::hero(SDL_Renderer *renderer, const std::string &titleID) {
+	std::string id = normalized(titleID);
+	if (id.empty()) return nullptr;
+	std::lock_guard<std::mutex> g(lock);
+	auto ready = heroDecoded.find(id);
+	if (ready != heroDecoded.end()) {
+		Texture &t = heroes[id];
+		if (t.texture) SDL_DestroyTexture(t.texture);
+		t.texture = upload(renderer, ready->second);
+		heroDecoded.erase(ready);
+	}
+	auto big = heroes.find(id);
+	if (big != heroes.end() && big->second.texture) {
+		big->second.used = tick;
+		return big->second.texture;
+	}
+	SDL_Texture *small = coverLocked(renderer, id);
+	if (small && !heroRequested[id]) { heroRequested[id] = true; heroQueue.push_back(id); wake.notify_one(); }
+	return small;
+}
+
+bool GameArt::palette(const std::string &titleID, ui::Palette &out) {
+	std::string id = normalized(titleID);
+	std::lock_guard<std::mutex> g(lock);
+	auto p = palettes.find(id);
+	if (p == palettes.end()) return false;
+	out = p->second;
+	return true;
+}
+
+void GameArt::frame() {
+	std::lock_guard<std::mutex> g(lock);
+	tick++;
+	// Nothing used in the last frame goes away (its draw list may still be pending): only what is older.
+	auto trim = [&](std::map<std::string, Texture> &list, std::map<std::string, bool> &asked, size_t keep) {
+		while (list.size() > keep) {
+			auto oldest = list.end();
+			for (auto t = list.begin(); t != list.end(); ++t)
+				if (t->second.used + 120 < tick && (oldest == list.end() || t->second.used < oldest->second.used)) oldest = t;
+			if (oldest == list.end()) return;
+			if (oldest->second.texture) SDL_DestroyTexture(oldest->second.texture);
+			asked[oldest->first] = false; // read again from the disk when it comes back
+			list.erase(oldest);
+		}
+	};
+	trim(textures, requested, 90);
+	trim(heroes, heroRequested, 4);
+	while (decoded.size() > 40) { requested[decoded.begin()->first] = false; decoded.erase(decoded.begin()); }
+	while (heroDecoded.size() > 4) { heroRequested[heroDecoded.begin()->first] = false; heroDecoded.erase(heroDecoded.begin()); } // passed by too quickly to be drawn
 }

@@ -3,6 +3,7 @@
 // controller can drive) on top of the same libchiaki core and C bridge as LANPlay for the Mac.
 #include "store.hpp"
 #include "art.hpp"
+#include "screens.hpp"
 #include "clips.hpp"
 #include "crash.hpp"
 #include "enhance.hpp"
@@ -14,6 +15,7 @@
 #include "http.hpp"
 #include "lights.hpp"
 #include "login.hpp"
+#include "motion.hpp"
 #include "psn.hpp"
 #include "stream.hpp"
 #include "sysmon.hpp"
@@ -119,7 +121,6 @@ struct App {
 	std::string libraryError;
 	std::atomic<bool> libraryLoading{false};
 	double libraryAt = -1e9;
-	int libraryFilter = 0;             // 0 all, 1 PS5, 2 PS4
 	std::thread libraryWorker;
 	// Starting a game on the PS5 through PSN (library, --title-id): sent → connect; after a login PIN, ask again.
 	std::thread launchWorker;
@@ -238,6 +239,10 @@ struct App {
 
 static App app;
 static Updater updater;
+static size_t homeConsole = 0;       // which paired console the home screen is about
+static std::string chosenGame;       // the game lighting the screen (title ID)
+static bool chosenByHand = false;    // picked by the person, not just the last one played: only then does the PS5 open it
+static BuiltInMotion tilt; // the Ally's own gyroscope, for controllers without one
 
 static void onDiscovery(void *, const LPDiscoveredHost *hosts, size_t count) {
 	std::lock_guard<std::mutex> g(app.foundLock);
@@ -356,7 +361,7 @@ static std::string shortPath(const std::string &folder) {
 
 /// The last 30 s / 1 min / 2 min of the session to Videos\LANPlay, as an MP4.
 static void saveClip() {
-	if (!app.stream || !app.stream->clips) { showToast("Clipes desligados (Configurações → Streaming)."); return; }
+	if (!app.stream || !app.stream->clips) { showToast("Clipes desligados. Ligue em Ajustes, Clipes."); return; }
 	LPStats st = app.stream->stats();
 	int w = int(st.width), h = int(st.height);
 	std::string folder = videosFolder();
@@ -501,6 +506,7 @@ static void startStream(int index, bool controllerOnly = false, bool internet = 
 	stopDiscovery(); // the console answers discovery on the same ports
 	app.psn.setActive(false);
 	app.resume.index = -1;
+	homeConsole = size_t(index); // the home screen follows, also from a shortcut, a launcher or the tray
 	app.store.sessionsPlayed++; // saved with the session's other changes
 	app.sessionConnected = false;
 	const GameProfile *profile = app.store.profileFor(app.sessionTitle, app.sessionGame);
@@ -590,6 +596,8 @@ static void clearDualSense() {
 
 static void endStream(bool rest) {
 	if (!app.stream) return;
+	tilt.want(false);
+	chosenByHand = false;
 	if (!app.reconnecting && app.launcher.active && app.launcher.standbyOnExit && app.launcher.streamed) rest = true; // --on-stream-exit=standby
 	std::string message = app.stream->message();
 	// A local session that never connected (the console did not answer on this network): away from
@@ -613,7 +621,7 @@ static void endStream(bool rest) {
 			SDL_Log("A rede local não respondeu (%s): tentando pela internet (PSN)", message.c_str());
 		} else {
 			SDL_Log("A rede local não respondeu (%s) e a PSN para jogar pela internet está desligada", message.c_str());
-			message = "O console não respondeu nesta rede. Para jogar fora de casa, entre na PSN em Configurações "
+			message = "O console não respondeu nesta rede. Para jogar fora de casa, entre na PSN em Ajustes "
 			          "(\"Jogar pela internet\" precisa ficar conectado).";
 		}
 	}
@@ -738,6 +746,7 @@ static void play(int index) {
 /// without the PlayStation-app login, or when already asking, it just connects.
 static void launchGame(int index, const std::string &titleID, const std::string &name) {
 	const Console &c = app.store.consoles[index];
+	if (app.launchState != 0) showToast("O pedido anterior ainda está na PSN: conectando sem abrir outro jogo.");
 	if (!c.ps5 || !app.psn.connected() || titleID.empty() || app.launchState != 0) { play(index); return; }
 	if (app.launchWorker.joinable()) app.launchWorker.join();
 	app.launchState = 1;
@@ -938,7 +947,21 @@ static void sendController() {
 		s.rx = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTX);
 		s.ry = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTY);
 		// Motion (SDL's convention is chiaki's: rad/s, and m/s² with +g on the axis pointing up).
-		if (app.live.motion && SDL_GamepadSensorEnabled(g, SDL_SENSOR_GYRO)) {
+		bool padTurns = SDL_GamepadSensorEnabled(g, SDL_SENSOR_GYRO);
+		tilt.want(app.live.motion && !padTurns);
+		if (app.live.motion && !padTurns) {
+			float gy[3], ac[3];
+			if (tilt.read(gy, ac)) {
+				s.has_motion = true;
+				s.gyro_x = gy[0]; s.gyro_y = gy[1]; s.gyro_z = gy[2];
+				s.accel_x = ac[0]; s.accel_y = ac[1]; s.accel_z = ac[2];
+			}
+			static double told = 0; // once a session
+			if (told != app.sessionStart && app.sessionPlayed > 10) {
+				told = app.sessionStart;
+				SDL_Log("Giroscópio: %s, %d leituras em %.0f s", tilt.status().c_str(), tilt.readings(), app.sessionPlayed);
+			}
+		} else if (app.live.motion) {
 			float gy[3] = {0, 0, 0}, ac[3] = {0, 0, 0};
 			if (SDL_GetGamepadSensorData(g, SDL_SENSOR_GYRO, gy, 3)) {
 				s.has_motion = true;
@@ -1113,58 +1136,6 @@ static void updateStats() {
 
 static float S(float v) { return v * ImGui::GetStyle().FontScaleDpi; }
 
-static bool bigButton(const char *label, float width = 0) {
-	return ImGui::Button(label, ImVec2(width, S(56)));
-}
-
-static void fullWindow(const char *name) {
-	const ImGuiViewport *vp = ImGui::GetMainViewport();
-	ImGui::SetNextWindowPos(vp->Pos);
-	ImGui::SetNextWindowSize(vp->Size);
-	// Edge to edge: no rounded frame or border around the whole screen.
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0);
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
-	ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.043f, 0.051f, 0.067f, 1)); // #0B0D11
-	ImGui::Begin(name, nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-	                            ImGuiWindowFlags_NoBringToFrontOnFocus);
-	ImGui::PopStyleColor();
-	ImGui::PopStyleVar(2);
-}
-
-// MARK: - Look (the Mac app's home: dark, PlayStation blue, cards)
-
-namespace look {
-const ImU32 bg = IM_COL32(15, 18, 23, 255);
-const ImU32 card = IM_COL32(22, 26, 33, 255);
-const ImU32 cardLine = IM_COL32(255, 255, 255, 14);
-const ImU32 blue = IM_COL32(0, 112, 209, 255);
-const ImU32 on = IM_COL32(51, 204, 115, 255);
-const ImU32 rest = IM_COL32(255, 158, 51, 255);
-const ImU32 gray = IM_COL32(140, 146, 158, 255);
-const ImU32 label = IM_COL32(150, 156, 168, 255);
-}
-
-// Segoe Fluent Icons (Windows 11) / Segoe MDL2 Assets codepoints.
-#define ICON_PLAY u8""
-#define ICON_POWER u8""
-#define ICON_SETTINGS u8""
-#define ICON_HISTORY u8""
-#define ICON_ADD u8""
-#define ICON_GAMEPAD u8""
-#define ICON_MORE u8""
-#define ICON_MOON u8""
-#define ICON_WIFI u8""
-#define ICON_GLOBE u8""
-
-static std::string ago(double unixTime) {
-	double d = double(time(nullptr)) - unixTime;
-	if (d < 60) return "agora";
-	if (d < 3600) return "há " + std::to_string(int(d / 60)) + " min";
-	if (d < 86400) return "há " + std::to_string(int(d / 3600)) + " h";
-	if (d < 2 * 86400) return "ontem";
-	return "há " + std::to_string(int(d / 86400)) + " dias";
-}
-
 static std::string duration(int seconds) {
 	if (seconds >= 3600) return std::to_string(seconds / 3600) + " h " + std::to_string(seconds % 3600 / 60) + " min";
 	if (seconds >= 60) return std::to_string(seconds / 60) + " min";
@@ -1206,638 +1177,657 @@ static void updateLastGames() {
 	if (changed) app.store.save();
 }
 
-static void pill(const char *text, ImU32 color) {
-	ImVec2 size = ImGui::CalcTextSize(text);
-	ImVec2 p = ImGui::GetCursorScreenPos();
-	float dot = S(8), padX = S(12), padY = S(5);
-	ImVec2 end(p.x + padX * 2 + dot + S(7) + size.x, p.y + size.y + padY * 2);
-	ImDrawList *dl = ImGui::GetWindowDrawList();
-	ImU32 fill = (color & 0x00FFFFFF) | (36u << 24);
-	dl->AddRectFilled(p, end, fill, (end.y - p.y) / 2);
-	dl->AddCircleFilled(ImVec2(p.x + padX + dot / 2, (p.y + end.y) / 2), dot / 2, color);
-	dl->AddText(ImVec2(p.x + padX + dot + S(7), p.y + padY), color, text);
-	ImGui::Dummy(ImVec2(end.x - p.x, end.y - p.y));
+// MARK: - Screens (src/screens.cpp draws them; here: what they show and what the buttons do)
+
+enum SettingsCategory { CatImage, CatSound, CatControls, CatEnergy, CatPanel, CatProfiles, CatClips, CatPSN, CatConsoles, CatAbout };
+static int settingsCategory = CatImage;
+
+static void sendLog(const std::string &text, const char *kind, bool tell);
+static void openSettings(int category) { settingsCategory = category; app.screen = Screen::Settings; }
+static void quitLANPlay() { SDL_Event quit{}; quit.type = SDL_EVENT_QUIT; SDL_PushEvent(&quit); }
+
+static bool sameTitle(const std::string &a, const std::string &b) {
+	return !a.empty() && !b.empty() && GameArt::normalized(a) == GameArt::normalized(b);
 }
 
-static bool primaryButton(const char *label, float width = 0) {
-	ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.44f, 0.82f, 1));
-	ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.1f, 0.52f, 0.92f, 1));
-	bool r = ImGui::Button(label, ImVec2(width, S(52)));
-	ImGui::PopStyleColor(2);
-	return r;
+/// 8.8 → "8,8".
+static std::string comma(double v, int digits = 1) {
+	char b[32];
+	SDL_snprintf(b, sizeof(b), "%.*f", digits, v);
+	for (char *c = b; *c; c++) if (*c == '.') *c = ',';
+	return b;
 }
 
-/// Secondary buttons over a picture: dark glass instead of a light veil, so they never look washed out.
-static bool glassButton(const char *label, float width = 0) {
-	ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.02f, 0.03f, 0.05f, 0.55f));
-	ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.02f, 0.03f, 0.05f, 0.75f));
-	ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.0f, 0.0f, 0.0f, 0.85f));
-	ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1);
-	ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1, 1, 1, 0.12f));
-	bool r = ImGui::Button(label, ImVec2(width, S(52)));
-	ImGui::PopStyleColor(4);
-	ImGui::PopStyleVar();
-	return r;
+static std::string hoursText(int minutes) {
+	if (minutes < 60) return std::to_string(minutes) + (minutes == 1 ? " minuto" : " minutos");
+	return std::to_string(minutes / 60) + (minutes < 120 ? " hora" : " horas");
 }
 
-static bool quietButton(const char *label, float width = 0) {
-	ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1, 1, 1, 0.08f));
-	ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1, 1, 1, 0.16f));
-	bool r = ImGui::Button(label, ImVec2(width, S(52)));
-	ImGui::PopStyleColor(2);
-	return r;
+static std::string controllerName() {
+	if (!app.gamepad) return "Nenhum";
+	const char *n = SDL_GetGamepadName(app.gamepad);
+	return n && *n ? n : "Controle";
 }
 
-static void sectionLabel(const char *text) {
-	ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(look::label));
-	ImGui::PushFont(app.semibold, ImGui::GetStyle().FontSizeBase * 0.72f);
-	ImGui::TextUnformatted(text);
-	ImGui::PopFont();
-	ImGui::PopStyleColor();
+static screens::Bar topBarState(int current) {
+	screens::Bar b;
+	b.tabs = {"Jogar", "Biblioteca", "Sessões", "Ajustes"};
+	b.current = current;
+	b.battery = batteryPercent(b.charging);
+	b.clock = clockTime(double(time(nullptr)));
+	return b;
 }
 
-/// The art next to the console's name: the cover, the game's name on blue, or the console state.
-static void heroArt(const Console &c, int state, SDL_Texture *cover, const std::string &game, ImVec2 size) {
-	ImDrawList *dl = ImGui::GetWindowDrawList();
-	ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + size.x, p.y + size.y);
-	float r = S(14);
-	dl->AddRectFilled(ImVec2(p.x + S(4), p.y + S(14)), ImVec2(q.x + S(4), q.y + S(18)), IM_COL32(0, 0, 0, 90), r); // shadow
-	if (cover) {
-		float tw, th;
-		SDL_GetTextureSize(cover, &tw, &th);
-		// Fill the frame, cropping the longer side (aspect fill).
-		float scale = std::max(size.x / tw, size.y / th);
-		float uw = size.x / (tw * scale), uh = size.y / (th * scale);
-		ImVec2 uv0((1 - uw) / 2, (1 - uh) / 2), uv1(uv0.x + uw, uv0.y + uh);
-		dl->AddImageRounded(ImTextureRef((ImTextureID)(intptr_t)cover), p, q, uv0, uv1, IM_COL32_WHITE, r);
-	} else if (!game.empty()) {
-		dl->AddRectFilled(p, q, look::blue, r);
-		ImGui::PushFont(app.bold, ImGui::GetStyle().FontSizeBase * 0.6f);
-		dl->AddText(ImVec2(p.x + S(20), p.y + S(18)), IM_COL32(255, 255, 255, 220), c.ps5 ? "PS5" : "PS4");
-		ImGui::PopFont();
-		ImGui::PushFont(app.bold, ImGui::GetStyle().FontSizeBase * 1.25f);
-		ImGui::PushTextWrapPos(0);
-		ImVec2 textSize = ImGui::CalcTextSize(game.c_str(), nullptr, false, size.x - S(40));
-		dl->AddText(app.bold, ImGui::GetFontSize(), ImVec2(p.x + S(20), q.y - S(20) - textSize.y), IM_COL32_WHITE,
-		            game.c_str(), nullptr, size.x - S(40));
-		ImGui::PopTextWrapPos();
-		ImGui::PopFont();
-	} else {
-		dl->AddRectFilled(p, q, IM_COL32(28, 32, 41, 255), r);
-		const char *icon = state == LP_HOST_STANDBY ? ICON_MOON : state == LP_HOST_READY ? ICON_GAMEPAD : ICON_GLOBE;
-		const char *text = state == LP_HOST_STANDBY ? "Em repouso" : state == LP_HOST_READY ? "Tela inicial" : "Fora desta rede";
-		ImGui::PushFont(app.regular, ImGui::GetStyle().FontSizeBase * 2.6f);
-		ImVec2 is = ImGui::CalcTextSize(icon);
-		dl->AddText(ImVec2((p.x + q.x - is.x) / 2, (p.y + q.y) / 2 - is.y), look::label, icon);
-		ImGui::PopFont();
-		ImVec2 ts = ImGui::CalcTextSize(text);
-		dl->AddText(ImVec2((p.x + q.x - ts.x) / 2, (p.y + q.y) / 2 + S(12)), look::label, text);
-	}
-	ImGui::Dummy(size);
+static void followTab(const screens::Bar &b) {
+	static const Screen order[] = {Screen::Home, Screen::Library, Screen::History, Screen::Settings};
+	if (b.wanted >= 0 && b.wanted < 4 && b.wanted != b.current) app.screen = order[b.wanted];
 }
 
-static bool heroCard(int i, float width) {
-	Console &c = app.store.consoles[i];
-	LPDiscoveredHost h;
-	bool found = findHost(c, h);
-	int state = found ? h.state : -1;
-	PresenceGame game;
-	bool playing = runningGame(c, game);
-	SDL_Texture *blurred = nullptr;
-	SDL_Texture *cover = playing ? app.art.cover(app.renderer, game.titleID, &blurred) : nullptr;
-	bool waking = app.wakingIndex == i;
-
-	ImDrawList *dl = ImGui::GetWindowDrawList();
-	ImVec2 p = ImGui::GetCursorScreenPos();
-	float height = S(330), pad = S(34);
-	ImVec2 q(p.x + width, p.y + height);
-	// Background: the cover, stretched tiny-to-large (soft), under a dark gradient; or a plain card.
-	float round = S(22);
-	dl->AddRectFilled(p, q, playing && !cover ? IM_COL32(10, 30, 68, 255) : look::card, round);
-	if (blurred) {
-		// The cover, blurred and dimmed; darker on the left where the text is. Only the left and right
-		// pieces touch the rounded corners, so only they are rounded; the gradient sits in between.
-		dl->AddImageRounded(ImTextureRef((ImTextureID)(intptr_t)blurred), p, q, ImVec2(0.12f, 0.12f), ImVec2(0.88f, 0.88f),
-		                    IM_COL32(120, 120, 132, 255), round);
-		float a = p.x + width * 0.42f, b = p.x + width * 0.82f;
-		dl->AddRectFilled(p, ImVec2(a, q.y), IM_COL32(6, 8, 12, 175), round, ImDrawFlags_RoundCornersLeft);
-		dl->AddRectFilledMultiColor(ImVec2(a, p.y), ImVec2(b, q.y), IM_COL32(6, 8, 12, 175), IM_COL32(6, 8, 12, 60),
-		                            IM_COL32(6, 8, 12, 60), IM_COL32(6, 8, 12, 175));
-		dl->AddRectFilled(ImVec2(b, p.y), q, IM_COL32(6, 8, 12, 60), round, ImDrawFlags_RoundCornersRight);
-	}
-	dl->AddRect(p, q, look::cardLine, S(22));
-
-	ImVec2 art(S(210), S(262));
-	ImGui::SetCursorScreenPos(ImVec2(p.x + pad, p.y + (height - art.y) / 2));
-	heroArt(c, state, cover, playing ? game.name : "", art);
-
-	float x = p.x + pad + art.x + S(36), y = p.y + S(52);
-	ImGui::SetCursorScreenPos(ImVec2(x, y));
-	ImGui::BeginGroup();
-	if (waking) pill("Acordando…", look::rest);
-	else if (playing) pill("Jogando agora", look::on);
-	else if (state == LP_HOST_READY) pill("Ligado", look::on);
-	else if (state == LP_HOST_STANDBY) pill("Em repouso", look::rest);
-	else pill("Não encontrado", look::gray);
-	ImGui::SameLine();
-	std::string meta = c.nickname + " · " + c.host;
-	if (found && h.system_version[0] && SDL_strlen(h.system_version) >= 4)
-		meta = c.nickname + " · sistema " + std::to_string(SDL_atoi(std::string(h.system_version, 2).c_str())) + "."
-		       + std::string(h.system_version + 2, 2) + " · " + c.host;
-	ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(4));
-	ImGui::TextDisabled("%s", meta.c_str());
-
-	ImGui::PushFont(app.bold, ImGui::GetStyle().FontSizeBase * 1.9f);
-	ImGui::PushTextWrapPos(p.x + width - pad - ImGui::GetWindowPos().x);
-	ImGui::TextUnformatted(playing ? game.name.c_str() : c.nickname.c_str());
-	ImGui::PopTextWrapPos();
-	ImGui::PopFont();
-	if (playing && c.lastTitleID == game.titleID && c.lastSince > 0)
-		ImGui::TextDisabled("Aberto desde as %s · %s", clockTime(c.lastSince).c_str(), game.titleID.c_str());
-	else if (!playing && !c.lastGame.empty())
-		ImGui::TextDisabled("Último jogo: %s · %s", c.lastGame.c_str(), ago(c.lastSeen).c_str());
-	else if (!found && app.remote.connected())
-		ImGui::TextDisabled("Fora de casa: o LANPlay conecta pela PSN (deixe o console em repouso com a internet ligada).");
-	else if (!found)
-		ImGui::TextDisabled("O console não respondeu nesta rede. Conecte a conta PSN para jogar pela internet.");
-	ImGui::Dummy(ImVec2(0, S(14)));
-
-	bool removed = false;
-	ImGui::PushID(i);
-	if (waking) {
-		if (glassButton("Cancelar", S(180))) app.wakingIndex = -1;
-	} else {
-		std::string main = playing ? std::string(ICON_PLAY "  Continuar jogando")
-		                 : state == LP_HOST_STANDBY ? std::string(ICON_POWER "  Acordar e jogar")
-		                 : !found && app.remote.connected() ? std::string(ICON_GLOBE "  Jogar pela internet")
-		                 : std::string(ICON_PLAY "  Jogar");
-		if (primaryButton(main.c_str(), S(280))) play(i);
-		if (i == 0) ImGui::SetItemDefaultFocus(); // the controller starts on "Jogar"
-		ImGui::SameLine();
-		if (state == LP_HOST_READY && glassButton("Só controle")) startStream(i, true);
-		if (state == LP_HOST_READY) ImGui::SameLine();
-		if (state == LP_HOST_STANDBY && glassButton("Só acordar")) lp_wakeup(c.host.c_str(), c.registKey.data(), c.ps5);
-		if (state == LP_HOST_STANDBY) ImGui::SameLine();
-		if (glassButton(ICON_MORE, S(64))) ImGui::OpenPopup("more");
-		if (ImGui::BeginPopup("more")) {
-			if (ImGui::MenuItem("Esquecer este console")) {
-				if (app.wakingIndex == i) app.wakingIndex = -1;
-				else if (app.wakingIndex > i) app.wakingIndex--;
-				app.store.consoles.erase(app.store.consoles.begin() + i);
-				app.store.save();
-				removed = true;
-			}
-			ImGui::EndPopup();
-		}
-	}
-	ImGui::PopID();
-	ImGui::EndGroup();
-	ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + S(20)));
-	ImGui::Dummy(ImVec2(width, 0));
-	return removed;
+static SDL_Texture *artFor(const std::string &titleID) {
+	ui::artIs(GameArt::normalized(titleID));
+	return app.art.hero(app.renderer, titleID);
 }
 
-static void tile(const char *title, const std::string &value, const std::string &detail, float width) {
-	ImDrawList *dl = ImGui::GetWindowDrawList();
-	ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + width, p.y + S(104));
-	dl->AddRectFilled(p, q, look::card, S(16));
-	dl->AddRect(p, q, look::cardLine, S(16));
-	ImGui::SetCursorScreenPos(ImVec2(p.x + S(20), p.y + S(12)));
-	ImGui::BeginGroup();
-	sectionLabel(title);
-	ImGui::PushFont(app.semibold, ImGui::GetStyle().FontSizeBase * 1.1f);
-	ImGui::TextUnformatted(value.c_str());
-	ImGui::PopFont();
-	ImGui::TextDisabled("%s", detail.c_str());
-	ImGui::EndGroup();
-	ImGui::SetCursorScreenPos(ImVec2(q.x + S(16), p.y));
-}
-
-static void tiles(float width) {
-	float w = (width - S(32)) / 3;
-	ImVec2 start = ImGui::GetCursorScreenPos();
-	if (!app.history.records.empty()) {
-		auto &r = app.history.records.front();
-		char d[96];
-		SDL_snprintf(d, sizeof(d), "Rede %.1f ms · chegada→tela %.0f ms · %.0f Mbps", r.rttMs, r.localMs, r.mbps);
-		tile("ÚLTIMA SESSÃO", ago(r.start) + " · " + duration(r.seconds), d, w);
-	} else {
-		tile("ÚLTIMA SESSÃO", "Nenhuma ainda", "Cada sessão aparece aqui quando termina.", w);
-	}
-	std::string link;
-	double ping;
-	app.network.read(link, ping);
-	char pv[48], pd[80];
-	WifiLink wifi = app.network.wifi();
-	if (link == "Wi-Fi" && wifi.connected && !wifi.band().empty()) link += " " + wifi.band();
-	if (ping >= 0) SDL_snprintf(pv, sizeof(pv), "%s · %.1f ms", link.empty() ? "Rede" : link.c_str(), ping);
-	else SDL_snprintf(pv, sizeof(pv), "%s", link.empty() ? "Sem console" : (link + " · sem resposta").c_str());
-	SDL_snprintf(pd, sizeof(pd), "%s", ping < 0 ? "O console responde ao ping quando está ligado."
-	             : link.rfind("Wi-Fi", 0) == 0 && wifi.slowBand() ? "Wi-Fi de 2,4 GHz: use a rede de 5 GHz do roteador"
-	             : link.rfind("Wi-Fi", 0) == 0 && wifi.weak() ? "Sinal fraco: chegue mais perto do roteador"
-	             : ping < 8 ? "Recomendado: 1080p, 50 Mbps, ritmo imediato" : ping < 20 ? "Recomendado: 1080p, 30 Mbps"
-	             : "Rede lenta: tente 720p e 15 Mbps");
-	tile("REDE AGORA", pv, pd, w);
-	const char *padName = app.gamepad ? SDL_GetGamepadName(app.gamepad) : nullptr;
-	std::string pad = app.gamepad ? (padName ? padName : "Controle") : "Nenhum controle";
-	int percent = -1;
-	if (app.gamepad) {
-		SDL_PowerState ps = SDL_GetGamepadPowerInfo(app.gamepad, &percent);
-		if (percent >= 0) pad += " · " + std::to_string(percent) + " %" + (ps == SDL_POWERSTATE_CHARGING ? " (carregando)" : "");
-	}
-	tile("CONTROLE", pad, app.gamepad ? "View + Menu = menu (sair) · View + B = PS" : "Ligue o modo controle do Ally", w);
-	ImGui::SetCursorScreenPos(ImVec2(start.x, start.y + S(104) + S(16)));
-	ImGui::Dummy(ImVec2(width, 0));
-}
-
-static void welcomeCard(float width) {
-	ImDrawList *dl = ImGui::GetWindowDrawList();
-	ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + width, p.y + S(330));
-	dl->AddRectFilled(p, q, look::card, S(22));
-	dl->AddRect(p, q, look::cardLine, S(22));
-	ImGui::SetCursorScreenPos(ImVec2(p.x + S(60), p.y + S(70)));
-	ImGui::BeginGroup();
-	pill("Primeiros passos", look::blue);
-	ImGui::PushFont(app.bold, ImGui::GetStyle().FontSizeBase * 1.9f);
-	ImGui::TextUnformatted("Bem-vindo ao LANPlay");
-	ImGui::PopFont();
-	ImGui::PushTextWrapPos(p.x + width - S(60) - ImGui::GetWindowPos().x);
-	ImGui::TextDisabled("Pareie o PS5 uma vez e depois é só jogar, pela rede de casa, com o controle do Ally. "
-	                    "No console: Configurações → Sistema → Uso remoto → Vincular dispositivo.");
-	ImGui::PopTextWrapPos();
-	ImGui::Dummy(ImVec2(0, S(10)));
-	if (primaryButton(ICON_ADD "  Parear PS5", S(240))) app.screen = Screen::Pair;
-	ImGui::SetItemDefaultFocus();
-	ImGui::EndGroup();
-	ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + S(20)));
-	ImGui::Dummy(ImVec2(width, 0));
-}
-
-static void chip(const char *text, ImU32 dot) {
-	ImVec2 size = ImGui::CalcTextSize(text);
-	ImVec2 p = ImGui::GetCursorScreenPos();
-	ImVec2 q(p.x + size.x + S(dot ? 40 : 28), p.y + size.y + S(12));
-	ImDrawList *dl = ImGui::GetWindowDrawList();
-	dl->AddRectFilled(p, q, IM_COL32(255, 255, 255, 16), (q.y - p.y) / 2);
-	float x = p.x + S(14);
-	if (dot) { dl->AddCircleFilled(ImVec2(x + S(4), (p.y + q.y) / 2), S(4), dot); x += S(14); }
-	dl->AddText(ImVec2(x, p.y + S(6)), IM_COL32(220, 224, 232, 255), text);
-	ImGui::Dummy(ImVec2(q.x - p.x, q.y - p.y));
-}
-
-static void homeScreen() {
-	fullWindow("home");
-	const ImGuiViewport *vp = ImGui::GetMainViewport();
-	float width = std::min(vp->Size.x - S(80), S(1180));
-	float left = (vp->Size.x - width) / 2;
-
-	// Header: the name, then the controller and PSN on the right.
-	ImGui::SetCursorPos(ImVec2(left, S(28)));
-	ImGui::PushFont(app.bold, ImGui::GetStyle().FontSizeBase * 1.45f);
-	ImGui::TextUnformatted("LANPlay");
-	ImGui::PopFont();
-	const char *padName = app.gamepad ? SDL_GetGamepadName(app.gamepad) : nullptr;
-	std::string pad = std::string(ICON_GAMEPAD "  ") + (app.gamepad ? (padName ? padName : "Controle") : "Nenhum controle");
-	const char *psnText = app.psn.connected() ? "PSN conectada" : "PSN desligada";
-	bool charging;
-	int battery = batteryPercent(charging);
-	std::string batteryText = battery >= 0 ? std::to_string(battery) + " %" + (charging ? " · carregando" : "") : "";
-	float chipsWidth = ImGui::CalcTextSize(pad.c_str()).x + ImGui::CalcTextSize(psnText).x + S(28 + 40 + 12)
-	                   + (battery >= 0 ? ImGui::CalcTextSize(batteryText.c_str()).x + S(40 + 12) : 0);
-	ImGui::SameLine(left + width - chipsWidth);
-	if (battery >= 0) {
-		chip(batteryText.c_str(), charging ? look::on : battery <= 20 ? look::rest : look::gray);
-		ImGui::SameLine(0, S(12));
-	}
-	chip(pad.c_str(), 0);
-	ImGui::SameLine(0, S(12));
-	chip(psnText, app.psn.connected() ? look::on : look::gray);
-	ImGui::SetCursorPosX(left);
-	ImGui::Dummy(ImVec2(0, S(8)));
-
-	if (updater.state() == Updater::Ready) {
-		ImGui::SetCursorPosX(left);
-		ImGui::TextColored(ImVec4(0.4f, 0.85f, 0.5f, 1), "LANPlay %s está pronto para instalar.", updater.version().c_str());
-		ImGui::SameLine();
-		if (ImGui::SmallButton("Atualizar agora")) {
-			if (updater.apply(true)) { SDL_Event quit{}; quit.type = SDL_EVENT_QUIT; SDL_PushEvent(&quit); }
-			else app.notice = "Não foi possível instalar a atualização; ela será tentada ao abrir de novo.";
-		}
-	}
-	if (!app.crashOffer.empty()) {
-		ImGui::SetCursorPosX(left);
-		ImGui::PushTextWrapPos(left + width);
-		ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1), "O LANPlay fechou de repente da última vez. Enviar o log ajuda a corrigir: ele tem "
-		                   "dados técnicos (PC, rede local, consoles e jogos), sem senhas nem contas.");
-		ImGui::PopTextWrapPos();
-		ImGui::SetCursorPosX(left);
-		if (ImGui::SmallButton("Enviar o log")) {
-			sendLog(app.crashOffer, app.crashOfferKind, true);
-			app.crashOffer.clear();
-		}
-		ImGui::SameLine();
-		if (ImGui::SmallButton("Enviar sempre que travar")) {
-			sendLog(app.crashOffer, app.crashOfferKind, true);
-			app.crashOffer.clear();
-			app.store.settings.crashReports = true;
-			app.store.save();
-		}
-		ImGui::SameLine();
-		if (ImGui::SmallButton("Agora não##crash")) app.crashOffer.clear();
-	} else if (supportShown() && !app.store.supportAsked && app.store.sessionsPlayed >= 20 && updater.state() != Updater::Ready) {
-		ImGui::SetCursorPosX(left);
-		ImGui::TextDisabled("Curtindo o LANPlay? Ele é gratuito e de código aberto.");
-		ImGui::SameLine();
-		if (ImGui::SmallButton("Pagar um café")) openSupport();
-		ImGui::SameLine();
-		if (ImGui::SmallButton("Agora não##support")) { app.store.supportAsked = true; app.store.save(); }
-	}
-	{ // a notice ("Sessão encerrada.") is news for a few seconds, not part of the screen
-		static std::string shown;
-		static double since = 0;
-		if (app.notice != shown) { shown = app.notice; since = nowSeconds(); }
-		if (!app.notice.empty() && nowSeconds() - since > 8 && app.wakingIndex < 0 && !app.autoPlay) app.notice.clear();
-	}
-	if (!app.notice.empty()) { ImGui::SetCursorPosX(left); ImGui::TextDisabled("%s", app.notice.c_str()); }
-	ImGui::Dummy(ImVec2(0, S(6)));
-
-	if (app.store.consoles.empty()) {
-		ImGui::SetCursorPosX(left);
-		welcomeCard(width);
-	}
-	for (int i = 0; i < int(app.store.consoles.size()); i++) {
-		ImGui::SetCursorPosX(left);
-		if (heroCard(i, width)) break;
-	}
-	if (!app.store.consoles.empty()) {
-		app.network.setHost(app.store.consoles[0].host);
-		ImGui::SetCursorPosX(left);
-		tiles(width);
-	}
-
-	// Consoles answering on the network that are not paired yet.
-	std::vector<LPDiscoveredHost> found;
-	{ std::lock_guard<std::mutex> g(app.foundLock); found = app.found; }
-	bool header = false;
-	for (auto &h : found) {
-		bool known = false;
-		for (auto &c : app.store.consoles)
-			if (SDL_strcasecmp(c.macHex.c_str(), h.host_id) == 0 || c.host == h.host_addr) known = true;
-		if (known) continue;
-		if (!header) { ImGui::SetCursorPosX(left); sectionLabel("ENCONTRADOS NA REDE"); header = true; }
-		ImGui::PushID(h.host_id);
-		ImGui::SetCursorPosX(left);
-		ImGui::Text("%s · %s · %s", h.host_name, h.ps5 ? "PS5" : "PS4", h.host_addr);
-		ImGui::SameLine();
-		if (ImGui::SmallButton("Parear")) {
-			SDL_strlcpy(app.pairHost, h.host_addr, sizeof(app.pairHost));
-			app.pairPS5 = h.ps5;
-			app.screen = Screen::Pair;
-		}
-		ImGui::PopID();
-	}
-
-	// Footer.
-	ImGui::Dummy(ImVec2(0, S(4)));
-	ImGui::SetCursorPosX(left);
-	if (quietButton(ICON_ADD "  Parear outro console")) app.screen = Screen::Pair;
-	ImGui::SameLine();
-	if (quietButton(u8"\uE8F1" "  Biblioteca")) app.screen = Screen::Library; // Segoe "Library"
-	ImGui::SameLine();
-	if (quietButton(ICON_HISTORY "  Histórico de sessões")) app.screen = Screen::History;
-	ImGui::SameLine();
-	if (quietButton(ICON_SETTINGS "  Configurações")) app.screen = Screen::Settings;
-	{
-		const char *quitLabel = "Sair do LANPlay";
-		float w = ImGui::CalcTextSize(quitLabel).x + ImGui::GetStyle().FramePadding.x * 2;
-		ImGui::SameLine(std::max(ImGui::GetCursorPosX(), left + width - w));
-		ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.75f, 0.78f, 0.84f, 1));
-		if (quietButton(quitLabel)) { SDL_Event quit{}; quit.type = SDL_EVENT_QUIT; SDL_PushEvent(&quit); }
-		ImGui::PopStyleColor();
-	}
-	ImGui::End();
+/// The colours of the screen: the session's game while playing, else the one chosen on the home screen.
+static ui::Palette currentPalette() {
+	ui::Palette p;
+	const std::string &id = app.stream && !app.sessionTitle.empty() ? app.sessionTitle : chosenGame;
+	if (!id.empty()) app.art.palette(id, p);
+	return p;
 }
 
 // MARK: - Library
 
+static std::string libraryCachePath() {
+	char *dir = SDL_GetPrefPath("Buzato", "LANPlay");
+	std::string p = std::string(dir ? dir : "") + "library.tsv";
+	SDL_free(dir);
+	return p;
+}
+
+/// The list from last time, so the home screen has its games before PSN answers.
+static void loadLibraryCache() {
+	size_t size = 0;
+	char *data = (char *)SDL_LoadFile(libraryCachePath().c_str(), &size);
+	if (!data) return;
+	std::vector<LibraryGame> games;
+	std::string all(data, size);
+	SDL_free(data);
+	for (size_t at = 0; at < all.size() && games.size() < 5000;) {
+		size_t end = all.find('\n', at);
+		if (end == std::string::npos) end = all.size();
+		std::vector<std::string> f;
+		for (size_t p = at; p <= end;) {
+			size_t t = std::min(all.find('\t', p), end);
+			f.push_back(all.substr(p, t - p));
+			p = t + 1;
+		}
+		at = end + 1;
+		if (f.size() < 8 || f[1].empty()) continue;
+		LibraryGame g;
+		g.titleID = f[0]; g.name = f[1]; g.imageURL = f[2]; g.platform = f[3];
+		g.lastPlayed = SDL_atof(f[4].c_str());
+		g.minutesPlayed = SDL_atoi(f[5].c_str());
+		g.owned = f[6] == "1"; g.plus = f[7] == "1";
+		games.push_back(g);
+	}
+	std::lock_guard<std::mutex> g(app.libraryLock);
+	app.library = std::move(games);
+}
+
+static void saveLibraryCache(const std::vector<LibraryGame> &games) {
+	std::string out;
+	auto field = [&](std::string v, char end) {
+		for (char &c : v) if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+		out += v + end;
+	};
+	for (auto &g : games) {
+		field(g.titleID, '\t'); field(g.name, '\t'); field(g.imageURL, '\t'); field(g.platform, '\t');
+		field(std::to_string((long long)g.lastPlayed), '\t'); field(std::to_string(g.minutesPlayed), '\t');
+		field(g.owned ? "1" : "0", '\t'); field(g.plus ? "1" : "0", '\n');
+	}
+	std::string path = libraryCachePath(), fresh = path + ".new";
+	if (SDL_SaveFile(fresh.c_str(), out.data(), out.size())) SDL_RenamePath(fresh.c_str(), path.c_str());
+}
+
+static void forgetLibrary() {
+	std::lock_guard<std::mutex> g(app.libraryLock);
+	app.library.clear();
+	app.libraryAt = -1e9;
+	SDL_RemovePath(libraryCachePath().c_str());
+}
+
 static void loadLibrary(bool force) {
-	if (app.libraryLoading || (!force && nowSeconds() - app.libraryAt < 600)) return;
+	if (!app.psn.connected() || app.libraryLoading || (!force && nowSeconds() - app.libraryAt < 600)) return;
 	if (app.libraryWorker.joinable()) app.libraryWorker.join();
 	app.libraryLoading = true;
 	app.libraryAt = nowSeconds();
 	app.libraryWorker = std::thread([] {
 		std::vector<LibraryGame> games;
 		std::string error;
-		app.psn.library(games, error);
+		bool ok = app.psn.library(games, error);
 		std::stable_sort(games.begin(), games.end(), [](const LibraryGame &a, const LibraryGame &b) { return a.lastPlayed > b.lastPlayed; });
+		if (ok && !games.empty() && app.psn.connected()) saveLibraryCache(games);
 		std::lock_guard<std::mutex> g(app.libraryLock);
-		app.library = std::move(games);
+		if (!games.empty()) app.library = std::move(games); // offline: the list from last time stays
 		app.libraryError = error;
 		app.libraryLoading = false;
 	});
 }
 
-/// The console to play a game on: the first paired one of the game's kind (PS5 / PS4), else the first.
+/// The console to play a game on: the one on the home screen when it is of the game's kind, else the
+/// first that is (PS5 / PS4), else the first.
 static int consoleFor(const std::string &platform) {
-	for (size_t i = 0; i < app.store.consoles.size(); i++)
-		if ((platform == "PS5") == app.store.consoles[i].ps5) return int(i);
-	return app.store.consoles.empty() ? -1 : 0;
+	auto &cs = app.store.consoles;
+	bool ps5 = platform == "PS5";
+	if (homeConsole < cs.size() && cs[homeConsole].ps5 == ps5) return int(homeConsole);
+	for (size_t i = 0; i < cs.size(); i++) if (cs[i].ps5 == ps5) return int(i);
+	return cs.empty() ? -1 : int(std::min(homeConsole, cs.size() - 1));
+}
+
+static std::string gameMeta(const LibraryGame &g) {
+	std::string played = g.minutesPlayed == 0 && g.lastPlayed == 0 ? "Nunca aberto" : g.minutesPlayed ? hoursText(g.minutesPlayed) : "Já aberto";
+	return played + ", " + (g.platform.empty() ? "PS5" : g.platform) + (g.plus ? ", Plus" : "");
+}
+
+/// Lower case and without accents: "ragnarok" finds "Ragnarök".
+static std::string plain(const std::string &s) {
+	static const char *latin = "aaaaaaaceeeeiiiidnooooo ouuuuypsaaaaaaaceeeeiiiidnooooo ouuuuypy"; // U+00C0…U+00FF
+	std::string out;
+	for (size_t i = 0; i < s.size(); i++) {
+		unsigned char c = (unsigned char)s[i];
+		if (c == 0xC3 && i + 1 < s.size()) { out += latin[(unsigned char)s[++i] & 0x3F]; continue; }
+		if (c == 0xE2 && i + 2 < s.size()) { i += 2; continue; } // ™, ’, –
+		if (c == 0xC2 && i + 1 < s.size()) { i++; continue; }    // ®
+		out += char(tolower(c));
+	}
+	return out;
+}
+
+static bool isFavorite(const std::string &titleID) {
+	for (auto &f : app.store.favorites) if (sameTitle(f, titleID)) return true;
+	return false;
+}
+
+static screens::Game cardFor(const LibraryGame &g) {
+	screens::Game c;
+	c.id = g.titleID.empty() ? g.name : g.titleID;
+	c.name = g.name;
+	c.meta = gameMeta(g);
+	c.imageURL = g.imageURL;
+	c.favorite = !g.titleID.empty() && isFavorite(g.titleID);
+	return c;
+}
+
+static SDL_Texture *coverFor(const screens::Game &g) {
+	app.art.hint(g.id, g.imageURL);
+	return app.art.cover(app.renderer, g.id);
+}
+
+/// Opens `g` on the console at `index` (or goes back to it when it is the one open) and connects.
+static void playGame(int index, const LibraryGame &g, bool isOpen) {
+	const Console &c = app.store.consoles[size_t(index)];
+	chosenGame = g.titleID;
+	chosenByHand = true;
+	SDL_Log("Jogar %s (%s)%s", g.name.c_str(), g.titleID.c_str(), isOpen ? ", já aberto" : "");
+	app.notice.clear();
+	LPDiscoveredHost h;
+	bool resting = findHost(c, h) && h.state == LP_HOST_STANDBY;
+	// The game left open in rest mode is there when the console wakes: no need to ask PSN for it.
+	if (isOpen || (resting && sameTitle(g.titleID, c.lastTitleID))) play(index);
+	else launchGame(index, g.titleID, g.name); // PS5: the game opens by itself (through PSN)
 }
 
 static void libraryScreen() {
-	fullWindow("library");
 	loadLibrary(false);
-	const ImGuiViewport *vp = ImGui::GetMainViewport();
-	float width = std::min(vp->Size.x - S(80), S(1180)), left = (vp->Size.x - width) / 2;
-	ImGui::SetCursorPos(ImVec2(left, S(28)));
-	ImGui::PushFont(app.bold, ImGui::GetStyle().FontSizeBase * 1.45f);
-	ImGui::TextUnformatted("Biblioteca");
-	ImGui::PopFont();
-	ImGui::SetCursorPosX(left);
-	if (quietButton("Voltar", S(180))) app.screen = Screen::Home;
-	ImGui::SameLine();
-	for (int f = 0; f < 3; f++) {
-		static const char *names[] = {"Todos", "PS5", "PS4"};
-		if (f) ImGui::SameLine();
-		bool on = app.libraryFilter == f;
-		if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.44f, 0.82f, 1));
-		if (quietButton(names[f], S(110))) app.libraryFilter = f;
-		if (on) ImGui::PopStyleColor();
-	}
-	ImGui::SameLine();
-	if (quietButton("Atualizar", S(160))) loadLibrary(true);
-	if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
-
-	std::vector<LibraryGame> games;
-	std::string error;
-	{
-		std::lock_guard<std::mutex> g(app.libraryLock);
-		games = app.library;
-		error = app.libraryError;
-	}
-	ImGui::SetCursorPosX(left);
-	if (!app.psn.connected()) {
-		ImGui::TextDisabled("Entre na PSN em Configurações → Conta PSN para ver os seus jogos.");
-		if (primaryButton("Abrir Conta PSN", S(260))) app.screen = Screen::Settings;
-		ImGui::End();
-		return;
-	}
-	if (app.libraryLoading && games.empty()) { ImGui::TextDisabled("Carregando os seus jogos…"); ImGui::End(); return; }
-	if (!error.empty()) { ImGui::SetCursorPosX(left); ImGui::TextDisabled("%s", error.c_str()); }
-	ImGui::SetCursorPosX(left);
-	ImGui::TextDisabled("Tocar num jogo abre ele no PS5 (pela PSN, mesmo em repouso) e já conecta. No PS4, só conecta.");
-
+	screens::Library v;
+	static char search[64] = "";
+	static int filter = 0;
+	v.filters = {"Todos", "Favoritos", "Nunca abertos", "PS5", "PS4"};
+	v.filter = filter;
+	v.search = search;
+	v.searchSize = sizeof(search);
+	v.cover = coverFor;
+	v.art = artFor(chosenGame);
 	PresenceGame open;
 	bool playing = app.psn.presence(open);
-	float card = S(200), gap = S(18);
-	int perRow = std::max(1, int((width + gap) / (card + gap)));
-	int col = 0;
-	ImGui::SetCursorPosX(left);
-	for (size_t i = 0; i < games.size(); i++) {
-		const LibraryGame &g = games[i];
-		if (app.libraryFilter == 1 && g.platform != "PS5") continue;
-		if (app.libraryFilter == 2 && g.platform != "PS4") continue;
-		if (col) ImGui::SameLine(0, gap);
-		else ImGui::SetCursorPosX(left);
-		ImGui::PushID(int(i));
-		ImVec2 p = ImGui::GetCursorScreenPos();
-		bool pressed = ImGui::InvisibleButton("game", ImVec2(card, card * 1.0f + S(64)));
-		bool hot = ImGui::IsItemHovered() || ImGui::IsItemFocused();
-		ImDrawList *dl = ImGui::GetWindowDrawList();
-		ImVec2 q(p.x + card, p.y + card);
-		// Only what is on screen: every purchase ever made would be hundreds of downloads and textures.
-		SDL_Texture *cover = nullptr;
-		if (ImGui::IsItemVisible()) { app.art.hint(g.titleID, g.imageURL); cover = app.art.cover(app.renderer, g.titleID); }
-		if (cover) dl->AddImageRounded(ImTextureRef((ImTextureID)(intptr_t)cover), p, q, ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, S(14));
-		else dl->AddRectFilled(p, q, look::card, S(14));
-		if (hot) dl->AddRect(ImVec2(p.x - S(3), p.y - S(3)), ImVec2(q.x + S(3), q.y + S(3)), look::blue, S(16), 0, S(3));
-		bool isOpen = playing && GameArt::normalized(open.titleID) == GameArt::normalized(g.titleID);
-		if (isOpen) {
-			ImVec2 a(p.x + S(10), p.y + S(10));
-			const char *t = "Aberto agora";
-			ImVec2 ts = ImGui::CalcTextSize(t);
-			dl->AddRectFilled(a, ImVec2(a.x + ts.x + S(16), a.y + ts.y + S(8)), IM_COL32(20, 140, 70, 230), S(8));
-			dl->AddText(ImVec2(a.x + S(8), a.y + S(4)), IM_COL32_WHITE, t);
+	std::vector<LibraryGame> games;
+	std::string error, needle = plain(search);
+	{
+		std::lock_guard<std::mutex> g(app.libraryLock);
+		for (auto &x : app.library) {
+			bool never = x.minutesPlayed == 0 && x.lastPlayed == 0;
+			if ((filter == 1 && !isFavorite(x.titleID)) || (filter == 2 && !never) || (filter == 3 && x.platform != "PS5") || (filter == 4 && x.platform != "PS4")) continue;
+			if (!needle.empty() && plain(x.name).find(needle) == std::string::npos) continue;
+			games.push_back(x);
 		}
-		ImGui::PushClipRect(ImVec2(p.x, q.y), ImVec2(q.x, q.y + S(64)), true);
-		dl->AddText(app.semibold, ImGui::GetStyle().FontSizeBase * 0.8f * ImGui::GetStyle().FontScaleDpi, ImVec2(p.x + S(2), q.y + S(8)),
-		            IM_COL32(235, 238, 244, 255), g.name.c_str(), nullptr, card - S(4));
-		char meta[64];
-		SDL_snprintf(meta, sizeof(meta), "%s · %s", g.platform.c_str(), g.minutesPlayed == 0 && g.lastPlayed == 0 ? "nunca aberto" : g.minutesPlayed >= 60 ? (std::to_string(g.minutesPlayed / 60) + " h").c_str()
-		                                                                             : (std::to_string(g.minutesPlayed) + " min").c_str());
-		dl->AddText(ImVec2(p.x + S(2), q.y + S(40)), look::label, meta);
-		ImGui::PopClipRect();
-		if (pressed) {
-			int index = consoleFor(g.platform);
-			if (index < 0) app.notice = "Pareie um console primeiro.";
-			else {
-				SDL_Log("Biblioteca: jogar %s (%s)", g.name.c_str(), g.titleID.c_str());
-				app.screen = Screen::Home;
-				if (isOpen) { app.notice.clear(); play(index); }
-				else launchGame(index, g.titleID, g.name); // PS5: the game opens by itself (through PSN)
+		error = app.libraryError;
+		if (app.library.empty() && !error.empty()) v.message = error;
+	}
+	v.loading = app.libraryLoading;
+	static std::string told; // the list on screen is from last time: say why, once
+	if (v.loading) told.clear();
+	else if (!error.empty() && v.message.empty() && told != error) { told = error; showToast("Lista da última vez. " + error); }
+	if (!app.psn.connected() && games.empty() && filter == 0 && !search[0]) {
+		v.message = "Entre na PSN para ver aqui os jogos que você já abriu e os que comprou.";
+		v.messageAction = "Entrar na PSN";
+	} else if (!v.message.empty()) v.messageAction = "Tentar de novo";
+	if (v.loading) v.message.clear();
+	for (auto &g : games) {
+		v.games.push_back(cardFor(g));
+		v.games.back().open = playing && sameTitle(open.titleID, g.titleID);
+	}
+	screens::Bar bar = topBarState(1);
+	screens::LibraryAnswer a = screens::library(v, bar);
+	size_t i = size_t(a.index);
+	switch (a.kind) {
+		case screens::LibraryAnswer::Filter: filter = a.index; break;
+		case screens::LibraryAnswer::Reload: loadLibrary(true); showToast("Atualizando a lista da PSN…"); break;
+		case screens::LibraryAnswer::MessageAction: if (app.psn.connected()) loadLibrary(true); else openSettings(CatPSN); break;
+		case screens::LibraryAnswer::Back: app.screen = Screen::Home; break;
+		case screens::LibraryAnswer::Favorite: {
+			if (i >= games.size() || games[i].titleID.empty()) break;
+			auto &f = app.store.favorites;
+			bool had = isFavorite(games[i].titleID);
+			if (had) f.erase(std::remove_if(f.begin(), f.end(), [&](const std::string &x) { return sameTitle(x, games[i].titleID); }), f.end());
+			else f.push_back(games[i].titleID);
+			app.store.save();
+			showToast(games[i].name + (had ? " saiu dos favoritos" : " entrou nos favoritos"));
+			break;
+		}
+		case screens::LibraryAnswer::Launch: {
+			if (i >= games.size()) break;
+			int index = consoleFor(games[i].platform);
+			app.screen = Screen::Home;
+			if (index < 0) { app.notice = "Pareie um console primeiro."; break; }
+			homeConsole = size_t(index);
+			playGame(index, games[i], v.games[i].open);
+			break;
+		}
+		default: break;
+	}
+	followTab(bar);
+}
+
+// MARK: - Connecting
+
+/// What is happening between "Jogar" and the picture, step by step; the steps are chosen when it starts.
+static std::vector<std::string> connectSteps;
+
+static bool connectingScreen(const std::string &first, bool last, const std::string &title, const std::string &titleID,
+                             const Console &c, const std::string &detail) {
+	if (!first.empty() && (connectSteps.empty() || connectSteps[0] != first)) connectSteps = {first, "Conectando"};
+	if (connectSteps.empty()) connectSteps = {"Conectando"};
+	screens::Connecting v;
+	v.title = title.empty() ? c.nickname : title;
+	v.console = c.ps5 ? "PS5" : "PS4";
+	v.wireLabel = app.stream && app.stream->viaInternet() ? "Pela internet" : "";
+	v.steps = connectSteps;
+	v.step = last ? int(connectSteps.size()) - 1 : 0;
+	v.detail = detail;
+	v.art = artFor(titleID);
+	return screens::connecting(v);
+}
+
+// MARK: - Home
+
+/// The games of the shelf, the most recent first and the open one at the front.
+static std::vector<LibraryGame> shelfGames(const Console &c, const PresenceGame *open) {
+	std::vector<LibraryGame> out;
+	std::string front = open ? open->titleID : c.lastTitleID, frontName = open ? open->name : c.lastGame;
+	{
+		std::lock_guard<std::mutex> g(app.libraryLock);
+		for (auto &x : app.library)
+			if (sameTitle(x.titleID, front)) { out.push_back(x); break; }
+		if (out.empty() && !front.empty()) {
+			LibraryGame x;
+			x.titleID = front;
+			x.name = frontName.empty() ? front : frontName;
+			x.platform = c.ps5 ? "PS5" : "PS4";
+			x.lastPlayed = c.lastSeen;
+			if (open) x.imageURL = open->iconURL;
+			out.push_back(x);
+		}
+		for (auto &x : app.library) {
+			if (out.size() >= 7) break;
+			if (x.titleID.empty() || sameTitle(x.titleID, front) || (!c.ps5 && x.platform == "PS5")) continue;
+			out.push_back(x);
+		}
+	}
+	if (out.size() < 2) // no PSN: what was played through LANPlay
+		for (auto &t : app.history.totals()) {
+			if (out.size() >= 7) break;
+			if (t.titleID.empty() || sameTitle(t.titleID, front)) continue;
+			LibraryGame x;
+			x.titleID = t.titleID; x.name = t.name; x.platform = c.ps5 ? "PS5" : "PS4";
+			x.minutesPlayed = t.seconds / 60; x.lastPlayed = t.last;
+			out.push_back(x);
+		}
+	return out;
+}
+
+/// What to tell on the home screen, one thing at a time, and its buttons.
+enum class HomeNotice { None, Crash, Update, Support };
+static bool updateLater = false;
+
+static HomeNotice homeNotice(screens::Notice &n) {
+	if (!app.crashOffer.empty()) {
+		n.text = "O LANPlay fechou de repente da última vez. O log ajuda a corrigir: tem dados técnicos (PC, rede, consoles e jogos), sem senhas nem contas.";
+		n.actions = {"Enviar o log", "Enviar sempre que travar", "Agora não"};
+		return HomeNotice::Crash;
+	}
+	if (updater.state() == Updater::Ready && !updateLater) {
+		n.text = "LANPlay " + updater.version() + " está pronto para instalar.";
+		n.actions = {"Atualizar agora", "Depois"};
+		return HomeNotice::Update;
+	}
+	if (supportShown() && !app.store.supportAsked && app.store.sessionsPlayed >= 20) {
+		n.text = "Curtindo o LANPlay? Ele é gratuito e de código aberto.";
+		n.actions = {"Pagar um café", "Agora não"};
+		return HomeNotice::Support;
+	}
+	return HomeNotice::None;
+}
+
+static void installUpdate() {
+	if (updater.apply(true)) quitLANPlay();
+	else app.notice = "Não foi possível instalar a atualização; ela será tentada ao abrir de novo.";
+}
+
+static void answerNotice(HomeNotice which, int action) {
+	if (which == HomeNotice::Crash) {
+		if (action < 2) sendLog(app.crashOffer, app.crashOfferKind, true);
+		if (action == 1) { app.store.settings.crashReports = true; app.store.save(); }
+		app.crashOffer.clear();
+	} else if (which == HomeNotice::Update) {
+		if (action == 0) installUpdate();
+		else updateLater = true;
+	} else if (which == HomeNotice::Support) {
+		if (action == 0) openSupport();
+		app.store.supportAsked = true;
+		app.store.save();
+	}
+}
+
+/// Paired consoles aside, the first one that answered on the network.
+static std::vector<LPDiscoveredHost> unpairedHosts() {
+	std::vector<LPDiscoveredHost> all, out;
+	{ std::lock_guard<std::mutex> g(app.foundLock); all = app.found; }
+	for (auto &h : all) {
+		bool known = false;
+		for (auto &c : app.store.consoles)
+			if (SDL_strcasecmp(c.macHex.c_str(), h.host_id) == 0 || c.host == h.host_addr) known = true;
+		if (!known) out.push_back(h);
+	}
+	return out;
+}
+
+static void pairWith(const LPDiscoveredHost *h) {
+	if (h) { SDL_strlcpy(app.pairHost, h->host_addr, sizeof(app.pairHost)); app.pairPS5 = h->ps5; }
+	app.notice.clear();
+	app.screen = Screen::Pair;
+}
+
+/// A notice ("Sessão encerrada.") is news for a few seconds, not part of the screen.
+static void showNotice(bool above) {
+	static std::string shown;
+	static double since = 0;
+	if (app.notice != shown) { shown = app.notice; since = nowSeconds(); }
+	if (app.notice.empty()) return;
+	if (nowSeconds() - since > 8) app.notice.clear();
+	else screens::toast(app.notice, above ? 92 : ui::designHeight() - 200);
+}
+
+static void homeQuit() { // Menu twice: one press alone is easy to do by accident
+	static double asked = -10;
+	if (nowSeconds() - asked < 3) { quitLANPlay(); return; }
+	asked = nowSeconds();
+	showToast("Aperte Menu de novo para sair do LANPlay");
+}
+
+static void welcomeScreen() {
+	auto hosts = unpairedHosts();
+	screens::Home v;
+	v.title = "Vamos parear o seu PS5";
+	v.status = "É só uma vez. No console, abra Configurações, Sistema, Uso remoto, Vincular dispositivo: ele mostra um código.";
+	v.primary = "Parear";
+	v.primaryIcon = ui::Icon::Plus;
+	v.console = "PS5";
+	v.wire = hosts.empty() ? ui::Wire::None : ui::Wire::Rest;
+	v.wireLabel = hosts.empty() ? "Procurando na rede" : std::string(hosts[0].host_name) + " respondeu";
+	HomeNotice which = homeNotice(v.notice);
+	screens::Bar bar = topBarState(0);
+	screens::HomeAnswer a = screens::home(v, bar);
+	showNotice(!v.notice.text.empty());
+	if (a.kind == screens::HomeAnswer::Primary) pairWith(hosts.empty() ? nullptr : &hosts[0]);
+	else if (a.kind == screens::HomeAnswer::Notice) answerNotice(which, a.index);
+	else if (a.kind == screens::HomeAnswer::Quit) homeQuit();
+	followTab(bar);
+}
+
+static void homeScreen() {
+	auto &consoles = app.store.consoles;
+	if (consoles.empty()) { chosenGame.clear(); welcomeScreen(); return; }
+	if (homeConsole >= consoles.size()) homeConsole = 0;
+	loadLibrary(false);
+
+	// On the way to a game: waking, asking PSN for it, waiting for the console.
+	int busy = app.wakingIndex >= 0 ? app.wakingIndex : app.launchState != 0 && app.launchIndex >= 0 ? app.launchIndex
+	         : app.resume.index >= 0 ? app.resume.index : -1;
+	if (busy < 0 && app.autoPlay) {
+		busy = int(homeConsole);
+		for (size_t i = 0; i < consoles.size(); i++) if (SDL_strcasecmp(consoles[i].nickname.c_str(), app.autoPlayName.c_str()) == 0) busy = int(i);
+	}
+	if (busy >= 0 && busy < int(consoles.size())) {
+		const Console c = consoles[size_t(busy)];
+		homeConsole = size_t(busy);
+		app.network.setHost(c.host);
+		const char *ps = c.ps5 ? "o PS5" : "o PS4";
+		bool waking = app.wakingIndex >= 0, launching = app.launchState != 0 && app.launchIndex >= 0;
+		std::string first = waking ? std::string("Acordando ") + ps : launching ? "Abrindo o jogo" : app.resume.index >= 0
+		                  ? std::string("Esperando ") + ps : std::string("Procurando ") + ps;
+		std::string id = !app.relaunchTitle.empty() ? app.relaunchTitle : waking || launching ? chosenGame : c.lastTitleID, name;
+		if (id.empty()) id = c.lastTitleID;
+		{
+			std::lock_guard<std::mutex> g(app.libraryLock);
+			for (auto &x : app.library) if (sameTitle(x.titleID, id)) { name = x.name; break; }
+		}
+		if (name.empty() && sameTitle(id, c.lastTitleID)) name = c.lastGame;
+		if (connectingScreen(first, false, name, id, c, app.notice)) {
+			SDL_Log("Cancelado antes de conectar (%s)", first.c_str());
+			bool resuming = app.resume.index >= 0;
+			if (launching) showToast("Cancelado. O pedido já foi à PSN: o jogo ainda pode abrir no console.");
+			app.wakingIndex = -1;
+			app.launchIndex = -1; // the request to PSN finishes by itself; it no longer connects
+			app.resume.index = -1;
+			app.autoPlay = false;
+			app.relaunchTitle.clear();
+			app.notice.clear();
+			if (resuming) { // the session it was coming back to ends here
+				app.resume.internetUntil = 0;
+				if (app.previousPower >= 0) { AllyPower::set(app.previousPower); app.previousPower = -1; }
+				if (app.launcher.active) finishLauncher(app.launcher.streamed ? 0 : 14);
 			}
 		}
-		ImGui::PopID();
-		if (++col == perRow) { col = 0; ImGui::Dummy(ImVec2(0, gap * 0.5f)); }
+		return;
 	}
-	if (games.empty() && !app.libraryLoading) { ImGui::SetCursorPosX(left); ImGui::TextDisabled("Nenhum jogo na lista da PSN."); }
-	ImGui::End();
+	connectSteps.clear();
+
+	Console &c = consoles[homeConsole];
+	const std::string ps = c.ps5 ? "PS5" : "PS4";
+	app.network.setHost(c.host);
+	LPDiscoveredHost h;
+	bool found = findHost(c, h);
+	int state = found ? h.state : -1;
+	static double missingSince = 0; // it may just not have answered yet
+	if (found) missingSince = 0;
+	else if (missingSince == 0) missingSince = nowSeconds();
+	PresenceGame open;
+	bool playing = runningGame(c, open);
+	std::vector<LibraryGame> games = shelfGames(c, playing ? &open : nullptr);
+
+	// The chosen game: the one that has just been opened on the console, else what was chosen here.
+	static std::string lastOpen;
+	std::string openID = playing ? open.titleID : "";
+	if (openID != lastOpen) { lastOpen = openID; if (!openID.empty()) { chosenGame = openID; chosenByHand = false; } }
+	if (!chosenByHand && !games.empty()) chosenGame = games[0].titleID; // the open one, else the last one
+	int selected = -1;
+	for (size_t i = 0; i < games.size(); i++) if (sameTitle(games[i].titleID, chosenGame)) { selected = int(i); break; }
+	if (selected < 0 && !chosenGame.empty()) { // chosen in the library, further back than the shelf goes
+		std::lock_guard<std::mutex> g(app.libraryLock);
+		for (auto &x : app.library) if (sameTitle(x.titleID, chosenGame)) { games.insert(games.begin() + (playing && !games.empty() ? 1 : 0), x); selected = playing && games.size() > 1 ? 1 : 0; break; }
+	}
+	if (selected < 0) { selected = 0; chosenGame = games.empty() ? "" : games[0].titleID; }
+	const LibraryGame *game = games.empty() ? nullptr : &games[size_t(selected)];
+	bool isOpen = game && playing && sameTitle(open.titleID, game->titleID);
+	bool opens = game && !isOpen && c.ps5 && game->platform != "PS4" ? app.psn.connected() : false; // PSN can start it
+
+	screens::Home v;
+	v.title = game ? game->name : c.nickname;
+	v.art = game ? artFor(game->titleID) : nullptr;
+	v.console = consoles.size() > 1 ? c.nickname : ps;
+	v.consoles = int(consoles.size());
+	for (auto &g : games) {
+		v.shelf.push_back(cardFor(g));
+		screens::Game &card = v.shelf.back();
+		card.open = playing && sameTitle(open.titleID, g.titleID);
+		card.cover = coverFor(card);
+	}
+	v.selected = selected;
+
+	enum Act { None, Play, Launch, Controller, Wake, Search, Internet };
+	Act act[3] = {None, None, None};
+	std::string played = !game ? "" : game->minutesPlayed == 0 && game->lastPlayed == 0 ? "Você ainda não abriu este jogo. "
+	                   : game->minutesPlayed ? (game->minutesPlayed < 60 ? hoursText(game->minutesPlayed) + " de jogo. " : hoursText(game->minutesPlayed) + " de jogo. ") : "";
+	Act start = opens && chosenByHand && !(state == LP_HOST_STANDBY && game && sameTitle(game->titleID, c.lastTitleID)) ? Launch : Play;
+	if (state == LP_HOST_READY) {
+		if (isOpen) {
+			v.status = c.lastTitleID == open.titleID && c.lastSince > 0 ? "Aberto no " + ps + " desde " + clockTime(c.lastSince) : "Aberto no " + ps;
+			v.primary = "Continuar jogando"; act[0] = Play;
+			v.second = "Só controle"; v.secondIcon = ui::Icon::Pad; act[1] = Controller;
+		} else if (opens) {
+			v.status = played + "O " + ps + " abre o jogo e o LANPlay já conecta.";
+			v.primary = "Abrir e jogar"; act[0] = Launch;
+			v.second = "Só conectar"; v.secondIcon = ui::Icon::Console; act[1] = Play;
+			v.third = "Só controle"; v.thirdIcon = ui::Icon::Pad; act[2] = Controller;
+		} else {
+			v.status = "O " + ps + " está ligado.";
+			v.primary = "Jogar"; act[0] = Play;
+			v.second = "Só controle"; v.secondIcon = ui::Icon::Pad; act[1] = Controller;
+		}
+		std::string link;
+		double ping;
+		app.network.read(link, ping);
+		WifiLink w = app.network.wifi();
+		bool wifi = link != "Cabo" && w.connected;
+		v.wire = ui::Wire::On;
+		v.wireLabel = wifi && !w.band().empty() ? w.band() : link.empty() ? "Na rede" : link;
+		if (ping >= 0) v.wireLabel += ", " + comma(ping) + " ms";
+		if (wifi && w.slowBand()) v.wireLabel += ", prefira a rede de 5 GHz";
+		else if (wifi && w.weak()) v.wireLabel += ", sinal fraco";
+	} else if (state == LP_HOST_STANDBY) {
+		v.status = played + (start == Launch ? "O " + ps + " acorda e abre este jogo." : "O " + ps + " está em repouso.");
+		v.primary = "Acordar e jogar"; act[0] = start;
+		v.second = "Só acordar"; v.secondIcon = ui::Icon::Moon; act[1] = Wake;
+		v.wire = ui::Wire::Rest;
+		if (start == Launch) { v.third = "Só conectar"; v.thirdIcon = ui::Icon::Console; act[2] = Play; }
+		v.wireLabel = "Pronto para acordar";
+	} else if (nowSeconds() - missingSince < 4) {
+		v.status = "Procurando o " + ps + " na rede…";
+		v.primary = "Jogar"; act[0] = Play;
+		v.wireLabel = "Procurando";
+	} else if (app.remote.connected()) {
+		v.status = played + "O " + ps + " não respondeu nesta rede: o jogo vem pela internet. Ele precisa estar ligado ou em repouso.";
+		if (start == Launch) { // another game was picked: say so, and let them just connect
+			v.primary = "Abrir pela internet";
+			v.second = "Só conectar"; v.secondIcon = ui::Icon::Console; act[1] = Play;
+			v.third = "Procurar de novo"; v.thirdIcon = ui::Icon::Refresh; act[2] = Search;
+		} else {
+			v.primary = "Jogar pela internet";
+			v.second = "Procurar de novo"; v.secondIcon = ui::Icon::Refresh; act[1] = Search;
+		}
+		v.primaryIcon = ui::Icon::Globe; act[0] = start;
+		v.wire = ui::Wire::Away;
+		v.wireLabel = "Pela internet";
+	} else {
+		v.status = "O " + ps + " não respondeu nesta rede. Veja se ele está ligado ou em repouso.";
+		v.primary = "Procurar de novo"; v.primaryIcon = ui::Icon::Refresh; act[0] = Search;
+		v.second = "Tentar mesmo assim"; v.secondIcon = ui::Icon::Play; act[1] = Play;
+		v.third = "Jogar pela internet"; v.thirdIcon = ui::Icon::Globe; act[2] = Internet;
+		v.wireLabel = "Sem resposta";
+	}
+	if (!app.gamepad) v.status += " Nenhum controle: ligue o modo controle do Ally.";
+	HomeNotice which = homeNotice(v.notice);
+
+	screens::Bar bar = topBarState(0);
+	screens::HomeAnswer a = screens::home(v, bar);
+	showNotice(!v.notice.text.empty());
+	int index = int(homeConsole);
+	auto run = [&](Act what) {
+		switch (what) {
+			case Play: play(index); break;
+			case Launch: playGame(index, *game, isOpen); break;
+			case Controller: startStream(index, true); break;
+			case Wake:
+				showToast(lp_wakeup(c.host.c_str(), c.registKey.data(), c.ps5) == 0 ? "Sinal enviado: o " + ps + " liga em alguns segundos."
+				                                                                     : "Não foi possível enviar o sinal para acordar o console.");
+				break;
+			case Search: missingSince = 0; stopDiscovery(); startDiscovery(); showToast("Procurando o " + ps + " na rede…"); break;
+			case Internet: openSettings(CatPSN); break;
+			default: break;
+		}
+	};
+	switch (a.kind) {
+		case screens::HomeAnswer::Primary: run(act[0]); break;
+		case screens::HomeAnswer::Second: run(act[1]); break;
+		case screens::HomeAnswer::Third: run(act[2]); break;
+		case screens::HomeAnswer::Select: if (a.index < int(games.size())) { chosenGame = games[size_t(a.index)].titleID; chosenByHand = true; } break;
+		case screens::HomeAnswer::Launch:
+			if (a.index < int(games.size())) {
+				LibraryGame g = games[size_t(a.index)];
+				playGame(index, g, playing && sameTitle(open.titleID, g.titleID));
+			}
+			break;
+		case screens::HomeAnswer::All: app.screen = Screen::Library; break;
+		case screens::HomeAnswer::NextConsole:
+			homeConsole = (homeConsole + 1) % consoles.size();
+			chosenGame.clear();
+			chosenByHand = false;
+			lastOpen.clear();
+			break;
+		case screens::HomeAnswer::Notice: answerNotice(which, a.index); break;
+		case screens::HomeAnswer::Quit: homeQuit(); break;
+		default: break;
+	}
+	followTab(bar);
 }
+
+// MARK: - Sessions
 
 static void historyScreen() {
-	fullWindow("history");
-	const ImGuiViewport *vp = ImGui::GetMainViewport();
-	float width = std::min(vp->Size.x - S(80), S(1180)), left = (vp->Size.x - width) / 2;
-	ImGui::SetCursorPos(ImVec2(left, S(28)));
-	ImGui::PushFont(app.bold, ImGui::GetStyle().FontSizeBase * 1.45f);
-	ImGui::TextUnformatted("Histórico de sessões");
-	ImGui::PopFont();
-	ImGui::SetCursorPosX(left);
-	if (quietButton("Voltar", S(180))) app.screen = Screen::Home;
-	ImGui::SetItemDefaultFocus();
+	screens::Sessions v;
+	double all = 0;
+	for (auto &r : app.history.records) all += r.seconds;
+	v.title = app.history.records.empty() ? "Nenhuma sessão ainda" : hoursText(int(all / 60)) + " de jogo pelo Ally";
 	auto totals = app.history.totals();
-	if (!totals.empty()) {
-		ImGui::SetCursorPosX(left);
-		sectionLabel("POR JOGO");
-		ImGui::SetCursorPosX(left);
-		for (size_t i = 0; i < totals.size() && i < 6; i++) {
-			auto &t = totals[i];
-			ImVec2 p = ImGui::GetCursorScreenPos();
-			ImDrawList *dl = ImGui::GetWindowDrawList();
-			ImVec2 q(p.x + S(320), p.y + S(110));
-			dl->AddRectFilled(p, q, look::card, S(14));
-			SDL_Texture *cover = app.art.cover(app.renderer, t.titleID);
-			ImVec2 a(p.x + S(12), p.y + S(12)), b(p.x + S(80), p.y + S(98));
-			if (cover) dl->AddImageRounded(ImTextureRef((ImTextureID)(intptr_t)cover), a, b, ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, S(8));
-			else dl->AddRectFilled(a, b, look::blue, S(8));
-			ImGui::SetCursorScreenPos(ImVec2(p.x + S(94), p.y + S(16)));
-			ImGui::BeginGroup();
-			ImGui::PushTextWrapPos(q.x - S(10) - ImGui::GetWindowPos().x);
-			ImGui::PushFont(app.semibold, ImGui::GetStyle().FontSizeBase);
-			ImGui::TextUnformatted(t.name.c_str());
-			ImGui::PopFont();
-			ImGui::PopTextWrapPos();
-			ImGui::TextDisabled("%s · %d %s", duration(t.seconds).c_str(), t.sessions, t.sessions == 1 ? "sessão" : "sessões");
-			ImGui::EndGroup();
-			ImGui::SetCursorScreenPos(ImVec2(q.x + S(14), p.y));
-			if ((i + 1) % 3 == 0) { ImGui::SetCursorScreenPos(ImVec2(ImGui::GetWindowPos().x + left, q.y + S(14))); }
-			if (i + 1 == std::min<size_t>(totals.size(), 6)) ImGui::SetCursorScreenPos(ImVec2(ImGui::GetWindowPos().x + left, q.y + S(20)));
-		}
-	}
-	ImGui::SetCursorPosX(left);
-	sectionLabel("SESSÕES");
-	if (app.history.records.empty()) { ImGui::SetCursorPosX(left); ImGui::TextDisabled("Nenhuma sessão ainda."); }
+	int most = 1;
+	for (auto &t : totals) most = std::max(most, t.seconds);
+	for (size_t i = 0; i < totals.size() && i < 5; i++)
+		v.totals.push_back({totals[i].name, duration(totals[i].seconds), float(totals[i].seconds) / float(most), app.art.cover(app.renderer, totals[i].titleID)});
 	for (auto &r : app.history.records) {
-		ImGui::SetCursorPosX(left);
-		ImGui::Text("%s", (r.game.empty() ? r.console : r.game).c_str());
-		ImGui::SameLine(left + S(520));
-		ImGui::TextDisabled("%s · %s · rede %.1f ms · chegada→tela %.0f ms · %.0f Mbps", ago(r.start).c_str(),
-		                    duration(r.seconds).c_str(), r.rttMs, r.localMs, r.mbps);
+		if (v.sessions.size() >= 100) break;
+		SDL_DateTime d;
+		SDL_TimeToDateTime(SDL_Time(r.start * 1e9), &d, true);
+		char when[32];
+		SDL_snprintf(when, sizeof(when), "%02d/%02d, %02d:%02d", d.day, d.month, d.hour, d.minute);
+		v.sessions.push_back({when, r.game.empty() ? r.console : r.game, duration(r.seconds),
+		                      r.rttMs > 0 ? comma(r.rttMs) + " ms, " + comma(r.mbps, 0) + " Mbps" : "sem medida",
+		                      r.localMs > 0 ? comma(r.localMs) + " ms" : "sem medida"});
 	}
-	ImGui::End();
-}
-
-/// The Ally's lights: the colour a session starts with, presets, and a test.
-static void lightsSettings(Settings &s) {
-	struct Preset { const char *name; uint32_t rgb; };
-	static const Preset presets[] = {{"Azul PS", 0x0070D1}, {"Vermelho", 0xE0102A}, {"Verde", 0x1ED760},
-	                                 {"Roxo", 0x8A2BE2}, {"Laranja", 0xFF7A00}, {"Branco", 0xFFFFFF}};
-	ImGui::Indent(S(28));
-	ImGui::TextDisabled("Sua cor (no começo do jogo, até o jogo mandar a dele, e depois de sair):");
-	for (size_t i = 0; i < sizeof(presets) / sizeof(presets[0]); i++) {
-		const Preset &p = presets[i];
-		ImVec4 c(((p.rgb >> 16) & 255) / 255.f, ((p.rgb >> 8) & 255) / 255.f, (p.rgb & 255) / 255.f, 1);
-		ImGui::PushID(int(i));
-		if (ImGui::ColorButton(p.name, c, ImGuiColorEditFlags_NoTooltip, ImVec2(S(44), S(44)))) {
-			s.lightColor = p.rgb;
-			app.lights.restore(s.lightColor); // show it at once (and keep it)
-		}
-		if (s.lightColor == p.rgb) {
-			ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
-			ImGui::GetWindowDrawList()->AddRect(ImVec2(a.x - S(3), a.y - S(3)), ImVec2(b.x + S(3), b.y + S(3)), IM_COL32_WHITE, S(6), 0, S(2));
-		}
-		ImGui::PopID();
-		ImGui::SameLine(0, S(14));
-	}
-	float rgb[3] = {((s.lightColor >> 16) & 255) / 255.f, ((s.lightColor >> 8) & 255) / 255.f, (s.lightColor & 255) / 255.f};
-	if (ImGui::ColorEdit3("##custom", rgb, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel)) {
-		s.lightColor = (uint32_t(rgb[0] * 255 + 0.5f) << 16) | (uint32_t(rgb[1] * 255 + 0.5f) << 8) | uint32_t(rgb[2] * 255 + 0.5f);
-		app.lights.setColor(s.lightColor); // live while dragging; saved when the test ends
-		app.lightTestUntil = nowSeconds() + 2;
-	}
-	ImGui::SameLine();
-	ImGui::TextDisabled("outra cor");
-	if (quietButton("Testar: piscar vermelho, verde e azul")) {
-		app.lightTest = 0;
-		app.lightTestUntil = nowSeconds() + 3;
-	}
-	if (app.lightTestUntil > 0) {
-		ImGui::SameLine();
-		ImGui::TextDisabled("Testando…");
-	}
-	ImGui::TextDisabled("Controle: %s. Se o Armoury Crate trocar a cor de volta, deixe o efeito dele em Estático.",
-	                    app.lights.status().c_str());
-	ImGui::Unindent(S(28));
+	v.art = artFor(chosenGame);
+	screens::Bar bar = topBarState(2);
+	if (screens::sessions(v, bar)) app.screen = Screen::Home;
+	followTab(bar);
 }
 
 // MARK: - Sending logs (the receiver on Coolify: logserver/ in this repo)
@@ -1893,388 +1883,417 @@ static void reportLastRun() {
 	sendLog(previous, crashed ? "crash" : "unexpected", false);
 }
 
-static void hudSettings(Settings &s, float width);
-static bool profileEditor(GameProfile &p);
+// MARK: - Settings
+
+/// A row with one of `values`; the current one is added when it is not on the list.
+static bool pickRow(const char *label, int &value, std::vector<int> values, const std::function<std::string(int)> &name,
+                    const char *help, bool enabled = true) {
+	if (std::find(values.begin(), values.end(), value) == values.end()) {
+		values.push_back(value);
+		std::sort(values.begin(), values.end());
+	}
+	std::vector<std::string> names;
+	for (int v : values) names.push_back(name(v));
+	int i = int(std::find(values.begin(), values.end(), value) - values.begin());
+	if (!ui::rowChoice(label, i, names, help, enabled)) return false;
+	value = values[size_t(i)];
+	return true;
+}
+
+static std::string mbpsText(int kbps) { return std::to_string(kbps / 1000) + " Mbps"; }
+static const std::vector<int> kRates = {5000, 10000, 15000, 20000, 25000, 30000, 35000, 40000, 45000, 50000, 55000, 60000};
+
+static bool percentRow(const char *label, float &value, float step, float low, float high, const char *help, bool enabled = true) {
+	std::vector<int> values;
+	for (float v = low; v < high + step / 2; v += step) values.push_back(int(std::lround(v * 100)));
+	int percent = int(std::lround(value * 100));
+	if (!pickRow(label, percent, values, [](int v) { return std::to_string(v) + "%"; }, help, enabled)) return false;
+	value = float(percent) / 100;
+	return true;
+}
+
+/// Something that cannot be undone: the second press, within a few seconds, does it.
+static bool confirmRow(const char *label, const std::string &value, const char *help) {
+	static std::string armed;
+	static double until = 0;
+	std::string key = std::to_string(ImGui::GetID(label));
+	bool waiting = armed == key && nowSeconds() < until;
+	if (!ui::rowAction(label, waiting ? "Aperte de novo para confirmar" : value, help)) return false;
+	if (waiting) { armed.clear(); return true; }
+	armed = key;
+	until = nowSeconds() + 5;
+	return false;
+}
+
+static void loginPSN() {
+	void *hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(app.window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+	if (app.store.settings.fullscreen) SDL_SetWindowFullscreen(app.window, false); // the sign-in window goes on top
+	LoginWindow::open(hwnd, [](const std::string &npsso, const std::string &remoteCode, const std::string &error) {
+		if (app.store.settings.fullscreen) SDL_SetWindowFullscreen(app.window, true);
+		if (npsso.empty()) { app.psnMessage = error; return; }
+		app.psnBusy = true;
+		app.psnMessage.clear();
+		if (app.psnWorker.joinable()) app.psnWorker.join();
+		app.psnWorker = std::thread([npsso, remoteCode] {
+			std::string a = app.psn.connect(npsso);
+			// The Remote Play page's code gives the token internet play needs; the npsso
+			// one only when the window was closed before that step.
+			std::string b = remoteCode.empty() ? app.remote.connect(npsso) : app.remote.connectWithCode(remoteCode);
+			app.psnMessage = a.empty() && b.empty() ? "Conectada." : !a.empty() ? a : b;
+			SDL_Log("Login PSN: jogo aberto %s, jogar pela internet %s", app.psn.connected() ? "conectado" : "desligado",
+			        app.remote.connected() ? "conectado" : "desligado");
+			app.psnBusy = false;
+		});
+	});
+}
+
+static void imageRows(Settings &s) {
+	int res = s.resolution == 4 ? 1 : 0, fps = s.fps == 60 ? 1 : 0;
+	if (ui::rowChoice("Resolução", res, {"720p", "1080p"}, "1080p usa toda a tela do Ally. 720p gasta menos rede e bateria.")) s.resolution = res ? 4 : 3;
+	if (ui::rowChoice("Quadros por segundo", fps, {"30", "60"}, "O PS5 manda no máximo 60. Para 120 na tela, ligue o AFMF para o LANPlay no "
+	                  "AMD Software ou no Armoury Crate; ele soma cerca de um quadro de atraso.")) s.fps = fps ? 60 : 30;
+	pickRow("Taxa máxima", s.bitrateKbps, kRates, mbpsText, "Mais taxa, menos blocos na imagem e mais rede. Em casa, 30 Mbps ou mais; com sinal fraco, 15.");
+	ui::rowToggle("Ajustar a taxa sozinho", s.autoQuality, "Aprende quanto a rede de cada console aguenta. A taxa máxima vira o teto.");
+	for (size_t i = 0; i < app.store.consoles.size(); i++) {
+		Console &c = app.store.consoles[i];
+		if (!s.autoQuality || c.learnedKbps <= 0) continue;
+		ImGui::PushID(int(i));
+		if (ui::rowAction(("Esquecer a taxa de " + c.nickname).c_str(), mbpsText(c.learnedKbps), "O que o LANPlay aprendeu nesta rede. Esquecer volta a começar pela taxa máxima.")) {
+			c.learnedKbps = 0;
+			app.store.save();
+		}
+		ImGui::PopID();
+	}
+	ui::rowToggle("HEVC (H.265)", s.hevc, "Mais qualidade na mesma taxa. Desligue só se a imagem falhar.");
+	ui::rowToggle("Melhorar a imagem", s.enhance, app.enhancer.ready() ? "Na placa de vídeo: amplia 720p com mais definição e desfaz o borrado da compressão."
+	                                                                 : "Indisponível neste Windows: o motivo está no log.", app.enhancer.ready());
+	if (s.enhance) percentRow("Nitidez", s.sharpness, 0.05f, 0, 1, "Quanto do borrado da compressão desfazer. Muito alto cria contornos.", app.enhancer.ready());
+	ui::rowToggle("Sincronia vertical", s.vsync, "Tira os cortes na imagem e soma alguns milissegundos de atraso. Com a tela em 120 Hz e FreeSync, deixe desligada.");
+	ui::rowToggle("Vídeo direto na GPU", s.directVideo, "Menos atraso e menos bateria. Desliga sozinho se o LANPlay fechar de repente com ele ligado.");
+	ui::rowToggle("Tela cheia", s.fullscreen, "Desligada, o LANPlay vira uma janela.");
+	ui::rowNote("Resolução, quadros, taxa e HEVC valem a partir da próxima conexão.");
+}
+
+static void soundRows(Settings &s) {
+	ui::rowToggle("Som com menos atraso", s.lowLatencyAudio, "Direto na placa de som do Windows (WASAPI), sem fila no caminho.");
+	ui::rowToggle("Vibração háptica dos jogos de PS5", s.hapticRumble, "Transforma a vibração fina do DualSense em vibração nos motores do Ally.");
+	if (s.hapticRumble) percentRow("Intensidade", s.hapticStrength, 0.25f, 0.25f, 2, "A força da vibração háptica nos motores do Ally.");
+	ui::rowToggle("DualSense pelo cabo: vibração de verdade", s.dualSenseHaptics, "Com o controle do PS5 ligado no USB, a vibração háptica sai nos atuadores dele.");
+	ui::rowToggle("DualSense: gatilhos adaptativos", s.triggerEffects, "A resistência dos gatilhos que os jogos de PS5 pedem.");
+	if (app.padIsDualSense) ui::rowNote(app.dualSense.isOpen() ? "DualSense conectado pelo cabo: vibração de verdade."
+	                                                          : "DualSense no Bluetooth, ou sem a saída de som: a vibração háptica vira vibração comum.");
+}
+
+static void controlRows(Settings &s) {
+	int percent = -1;
+	std::string pad = controllerName();
+	if (app.gamepad) {
+		SDL_PowerState ps = SDL_GetGamepadPowerInfo(app.gamepad, &percent);
+		if (percent >= 0) pad += ", " + std::to_string(percent) + "%" + (ps == SDL_POWERSTATE_CHARGING ? " carregando" : "");
+	}
+	ui::rowNote("Controle em uso: " + pad + (app.gamepad ? "" : ". Ligue o modo controle do Ally."));
+	ui::rowToggle("Giroscópio", s.motion, "Mira por movimento nos jogos que usam: o giroscópio do próprio Ally, ou o do DualSense quando ele está ligado.");
+	ui::rowHeading("Botões extras");
+	int remove = -1;
+	std::vector<std::string> actions;
+	for (int k = 1; k < ActCount; k++) actions.push_back(bindActionNames[k]);
+	for (size_t i = 0; i < s.bindings.size(); i++) {
+		Binding &b = s.bindings[i];
+		ImGui::PushID(int(i));
+		int a = b.action - 1;
+		std::string name = bindingName(b.kind, b.code);
+		if (ui::rowChoice(name.c_str(), a, actions, "O que este botão faz durante o jogo.")) b.action = a + 1;
+		if (confirmRow(("Remover " + name).c_str(), "", "O botão volta a valer como antes.")) remove = int(i);
+		ImGui::PopID();
+	}
+	if (remove >= 0) s.bindings.erase(s.bindings.begin() + remove);
+	if (ui::rowAction("Adicionar botão", app.capturing ? "Aperte o botão agora (Esc cancela)" : "", "Para M1, M2, teclas e pás: escolha aqui e depois aperte o botão.")) {
+		app.capturing = true;
+		app.capturedKind = -1;
+	}
+	if (app.capturedKind >= 0) { // a press came in: bind it (default: PS) or keep the one it already has
+		bool exists = false;
+		for (auto &b : s.bindings) if (b.kind == app.capturedKind && b.code == app.capturedCode) exists = true;
+		if (!exists) s.bindings.push_back({app.capturedKind, app.capturedCode, s.bindings.empty() ? int(ActPS) : int(ActClip)});
+		app.capturedKind = -1;
+	}
+	ui::rowNote("Os botões traseiros do Ally não chegam aos jogos sozinhos. No Armoury Crate, em Controle, Mapeamento de botões, "
+	            "dê a M1 e M2 uma tecla (F13 e F14, por exemplo) e adicione aqui.");
+	ui::rowHeading("Combinações durante o jogo");
+	ui::rowNote("View + Menu: menu do LANPlay\nView + B: botão PS\nView + X: clique do touchpad\nView + Y: barra de status\n"
+	            "View + A: microfone\nView + LB: capturar a tela\nView + RB: salvar o clipe\nView sozinho: Create\nTela de toque: touchpad");
+	ui::rowHeading("DualSense no Ally");
+	ui::rowNote("Pareie o controle do PS5 no Bluetooth do Windows ou ligue pelo cabo: ele passa a ser o controle do jogo. Create faz o "
+	            "papel do View (Create + Options abre o menu). PS, touchpad, giroscópio, luz, gatilhos e microfone funcionam direto.");
+}
+
+struct LightPreset { const char *name; uint32_t rgb; };
+static const LightPreset lightPresets[] = {{"Azul PlayStation", 0x0070D1}, {"Vermelho", 0xE0102A}, {"Laranja", 0xFF7A00}, {"Amarelo", 0xFFC400},
+                                           {"Verde", 0x1ED760}, {"Ciano", 0x00C8E0}, {"Roxo", 0x8A2BE2}, {"Rosa", 0xFF3D9A}, {"Branco", 0xFFFFFF}};
+
+static void energyRows(Settings &s) {
+	std::vector<std::string> modes = {"Não mudar", "Silencioso", "Desempenho", "Turbo"};
+	int choice = s.powerMode < 0 ? 0 : s.powerMode == AllyPower::Silent ? 1 : s.powerMode == AllyPower::Performance ? 2 : 3;
+	if (ui::rowChoice("Modo do Ally durante o jogo", choice, modes, app.allyPower ? "O modo de antes volta quando o jogo termina. Para streaming, Silencioso basta e gasta menos."
+	                  : "Só no ROG Ally, com o driver da ASUS.", app.allyPower))
+		s.powerMode = choice == 0 ? -1 : choice == 1 ? AllyPower::Silent : choice == 2 ? AllyPower::Performance : AllyPower::Turbo;
+	ui::rowToggle("Poupar na bateria", s.batterySaver, "Fora da tomada, usa 720p e até 15 Mbps.");
+	ui::rowToggle("Voltar ao jogo depois do repouso", s.resumeAfterSleep, "O Ally dormiu no meio do jogo: ao acordar, o LANPlay reconecta sozinho.");
+	ui::rowToggle("Wi-Fi em modo de jogo", s.wifiTuning, "Durante o jogo, sem economia de energia nem buscas de rede em segundo plano.");
+	ui::rowHeading("Luzes");
+	if (ui::rowToggle("Luzes com a cor do jogo", s.lights, "Os anéis do Ally acendem com a cor que o jogo manda para o controle do PS5.") && !s.lights)
+		app.lights.restore(s.lightColor);
+	if (!s.lights) return;
+	std::vector<std::string> names;
+	int which = -1;
+	for (auto &p : lightPresets) { if (p.rgb == s.lightColor) which = int(names.size()); names.push_back(p.name); }
+	names.push_back("Outra");
+	int custom = int(names.size()) - 1;
+	static bool other = false; // "Outra" chosen, with a colour that happens to be one of the list
+	if (which < 0) other = true;
+	int shown = other ? custom : which;
+	bool changed = false;
+	if (ui::rowChoice("Sua cor", shown, names, "Vale no começo do jogo, até ele mandar a dele, e depois de sair.")) {
+		other = shown == custom;
+		if (!other) { s.lightColor = lightPresets[shown].rgb; changed = true; }
+	}
+	if (other) {
+		float h, sat, val;
+		ImGui::ColorConvertRGBtoHSV(((s.lightColor >> 16) & 255) / 255.f, ((s.lightColor >> 8) & 255) / 255.f, (s.lightColor & 255) / 255.f, h, sat, val);
+		int hue = int(std::lround(h * 24)) % 24, strength = std::clamp(int(std::lround(sat * 10)), 0, 10);
+		std::vector<std::string> hues, strengths;
+		for (int i = 0; i < 24; i++) hues.push_back(std::to_string(i * 15) + "°");
+		for (int i = 0; i <= 10; i++) strengths.push_back(std::to_string(i * 10) + "%");
+		bool a = ui::rowChoice("Tom", hue, hues, "A volta das cores: 0° vermelho, 120° verde, 240° azul.");
+		bool b = ui::rowChoice("Intensidade da cor", strength, strengths, "0% é branco.");
+		if (a || b) {
+			float r, g, bl;
+			ImGui::ColorConvertHSVtoRGB(float(hue) / 24, float(strength) / 10, 1, r, g, bl);
+			s.lightColor = (uint32_t(r * 255 + 0.5f) << 16) | (uint32_t(g * 255 + 0.5f) << 8) | uint32_t(bl * 255 + 0.5f);
+			changed = true;
+		}
+	}
+	if (changed) app.lights.restore(s.lightColor); // shown at once (and kept)
+	if (ui::rowAction("Testar as luzes", app.lightTestUntil > 0 ? "Testando" : "", "Pisca vermelho, verde e azul.")) {
+		app.lightTest = 0;
+		app.lightTestUntil = nowSeconds() + 3;
+	}
+	ui::rowNote("Controle das luzes: " + app.lights.status() + ". Se o Armoury Crate trocar a cor de volta, deixe o efeito dele em Estático.");
+}
+
+static void drawHud(bool preview);
+static void hudRows(Settings &s);
+static bool profileRows(GameProfile &p);
+
+static void profilesRows() {
+	bool changed = false;
+	int remove = -1;
+	static int editing = -1;
+	auto &profiles = app.store.profiles;
+	ui::rowNote("Cada jogo pode ter a própria imagem, taxa, modo do Ally, vibração e giroscópio. Durante o jogo, View + Menu também abre o perfil dele.");
+	for (size_t i = 0; i < profiles.size(); i++) {
+		GameProfile &p = profiles[i];
+		ImGui::PushID(int(i));
+		bool on = editing == int(i);
+		if (ui::rowAction((p.name.empty() ? p.titleID : p.name).c_str(), on ? "Fechar" : "Editar", "O que este jogo muda nas configurações gerais.")) editing = on ? -1 : int(i);
+		if (editing == int(i)) {
+			if (profileRows(p)) changed = true;
+			if (confirmRow("Apagar este perfil", "", "O jogo volta a usar as configurações gerais.")) remove = int(i);
+		}
+		ImGui::PopID();
+	}
+	if (remove >= 0) { profiles.erase(profiles.begin() + remove); editing = -1; changed = true; }
+	std::vector<std::pair<std::string, std::string>> games; // the library's, without a profile yet
+	{
+		std::lock_guard<std::mutex> g(app.libraryLock);
+		for (auto &x : app.library)
+			if (!x.titleID.empty() && !app.store.profileFor(x.titleID, x.name)) games.push_back({x.titleID, x.name});
+	}
+	if (games.empty()) ui::rowNote("Para criar um perfil antes de jogar, entre na PSN: a lista dos seus jogos aparece aqui.");
+	else {
+		ui::rowHeading("Novo perfil");
+		static int pick = 0;
+		pick = std::clamp(pick, 0, int(games.size()) - 1);
+		std::vector<std::string> names;
+		for (auto &g : games) names.push_back(g.second);
+		ui::rowChoice("Jogo", pick, names, "Dos seus jogos, os que ainda não têm perfil. O mais recente vem primeiro.");
+		if (ui::rowAction("Criar o perfil", "", "Começa igual às configurações gerais.")) {
+			GameProfile p;
+			p.titleID = games[size_t(pick)].first;
+			p.name = games[size_t(pick)].second;
+			profiles.push_back(p);
+			editing = int(profiles.size()) - 1;
+			changed = true;
+		}
+	}
+	if (changed) app.store.save();
+}
+
+static void clipRows(Settings &s) {
+	pickRow("Guardar os últimos", s.clipSeconds, {0, 30, 60, 120}, [](int v) {
+		return v == 0 ? std::string("Desligado") : v < 60 ? std::to_string(v) + " segundos" : v == 60 ? std::string("1 minuto") : std::to_string(v / 60) + " minutos";
+	}, "O LANPlay guarda o fim do jogo na memória; View + RB salva em vídeo.");
+	ui::rowNote("View + RB salva o clipe na pasta Vídeos, LANPlay.\nView + LB salva uma captura na pasta Imagens, LANPlay.");
+}
+
+static void accountRows() {
+	bool presence = app.psn.connected(), internet = app.remote.connected();
+	ui::rowNote("Com a PSN, o LANPlay mostra os seus jogos, sabe qual está aberto, abre qualquer um direto e joga fora de casa. O acesso fica "
+	            "criptografado neste Windows.");
+	if (presence || internet) {
+		PresenceGame g;
+		std::string now = app.psn.presence(g) ? "Aberto agora: " + g.name : app.psn.lastStatus();
+		ui::rowNote(std::string("Seus jogos: ") + (presence ? "conectado" : "desligado") + "\nJogar pela internet: " + (internet ? "conectado" : "desligado")
+		            + (presence && !now.empty() ? "\n" + now : ""));
+	}
+	if (!presence || !internet) {
+		bool opening = app.psnBusy || LoginWindow::isOpen();
+		if (ui::rowAction(presence || internet ? "Entrar de novo na PSN" : "Entrar na PSN", opening ? "Entrando" : "", "Abre a página da Sony aqui mesmo: senha, código de verificação e teclado de toque funcionam.", !opening)) loginPSN();
+	}
+	if ((presence || internet) && confirmRow("Sair da PSN", "", "Apaga o acesso deste Windows. Os consoles continuam pareados.")) {
+		app.psn.disconnect();
+		app.remote.disconnect();
+		forgetLibrary();
+	}
+	if (!app.psnBusy && !app.psnMessage.empty()) ui::rowNote(app.psnMessage);
+	// The account ID the Remote Play login reports fills the pairing field when it is empty.
+	static char account[32] = "";
+	static std::string loaded = "-";
+	if (!app.psnBusy && app.store.accountIDBase64.empty() && !app.remote.accountID().empty()) {
+		app.store.accountIDBase64 = app.remote.accountID();
+		app.psn.setAccount(app.store.accountIDBase64);
+	}
+	if (loaded != app.store.accountIDBase64) { loaded = app.store.accountIDBase64; SDL_strlcpy(account, loaded.c_str(), sizeof(account)); }
+	ui::rowHeading("Se precisar");
+	if (ui::rowInput("ID da conta", account, sizeof(account), "O ID da sua conta em base64, usado para parear. Entrar na PSN preenche sozinho.")) {
+		app.store.accountIDBase64 = loaded = account;
+		app.psn.setAccount(app.store.accountIDBase64);
+	}
+	if (presence && internet) return;
+	static bool manual = false;
+	if (ui::rowAction("Entrar colando o npsso", manual ? "Fechar" : "", "Para quando a página da Sony não abre aqui.")) manual = !manual;
+	if (!manual) return;
+	if (ui::rowAction("Abrir a página do npsso", "", "Entre na conta PlayStation no navegador antes. Depois copie o valor de npsso, ou o texto inteiro.")) SDL_OpenURL("https://ca.account.sony.com/api/v1/ssocookie");
+	ui::rowInput("npsso", app.npsso, sizeof(app.npsso), "Cole aqui o valor copiado.", ImGuiInputTextFlags_Password);
+	if (ui::rowAction("Conectar", app.psnBusy ? "Conectando" : "", "", !app.psnBusy && app.npsso[0])) {
+		app.psnBusy = true;
+		app.psnMessage.clear();
+		if (app.psnWorker.joinable()) app.psnWorker.join();
+		std::string pasted = app.npsso;
+		SDL_memset(app.npsso, 0, sizeof(app.npsso));
+		app.psnWorker = std::thread([pasted] {
+			std::string a = app.psn.connect(pasted);
+			std::string b = app.remote.connect(pasted);
+			app.psnMessage = a.empty() && b.empty() ? "Conectada." : !a.empty() && !b.empty() ? a : (a.empty() ? b : a);
+			app.psnBusy = false;
+		});
+	}
+}
+
+static void consoleRows() {
+	auto &consoles = app.store.consoles;
+	int remove = -1;
+	for (size_t i = 0; i < consoles.size(); i++) {
+		const Console &c = consoles[i];
+		LPDiscoveredHost h;
+		bool found = findHost(c, h);
+		std::string detail = std::string(stateText(c)) + ", " + c.host;
+		if (found && SDL_strlen(h.system_version) >= 4)
+			detail += ", sistema " + std::to_string(SDL_atoi(std::string(h.system_version, 2).c_str())) + "." + std::string(h.system_version + 2, 2);
+		ImGui::PushID(int(i));
+		ui::rowHeading(c.nickname);
+		ui::rowNote((c.ps5 ? "PS5 " : "PS4 ") + detail);
+		if (consoles.size() > 1 && ui::rowAction("Mostrar na tela inicial", homeConsole == i ? "É este" : "", "Na tela inicial, X também troca de console.")) { homeConsole = i; chosenGame.clear(); chosenByHand = false; }
+		if (ui::rowAction("Criar atalho para jogar direto", "", "Na área de trabalho: abre o LANPlay, acorda o console e conecta. Dá para adicionar no Armoury Crate e na Steam.")) {
+			std::string err = createDesktopShortcut("Jogar no " + c.nickname, "--jogar \"" + c.nickname + "\"", "LANPlay: conecta ao " + c.nickname);
+			showToast(err.empty() ? "Atalho criado na área de trabalho" : err);
+		}
+		if (confirmRow("Esquecer este console", "", "Para jogar nele de novo será preciso parear outra vez.")) remove = int(i);
+		ImGui::PopID();
+	}
+	if (remove >= 0) {
+		if (app.wakingIndex == remove) app.wakingIndex = -1;
+		else if (app.wakingIndex > remove) app.wakingIndex--;
+		if (app.launchIndex == remove) app.launchIndex = -1;
+		else if (app.launchIndex > remove) app.launchIndex--;
+		app.resume.index = -1;
+		consoles.erase(consoles.begin() + remove);
+		homeConsole = 0;
+		app.store.save();
+	}
+	auto hosts = unpairedHosts();
+	ui::rowHeading("Parear");
+	for (auto &h : hosts) {
+		ImGui::PushID(h.host_id);
+		if (ui::rowAction((std::string("Parear ") + h.host_name).c_str(), h.ps5 ? "PS5" : "PS4", "Respondeu nesta rede e ainda não está pareado.")) pairWith(&h);
+		ImGui::PopID();
+	}
+	if (ui::rowAction("Parear outro console", "", "Pelo endereço, para quando ele não aparece sozinho.")) pairWith(nullptr);
+}
+
+static void aboutRows(Settings &s) {
+	std::string status;
+	bool ready = false;
+	switch (updater.state()) {
+		case Updater::Checking: status = "Procurando atualização"; break;
+		case Updater::Downloading: status = "Baixando a versão " + updater.version(); break;
+		case Updater::Ready: ready = true; break;
+		case Updater::UpToDate: status = "Esta é a versão mais nova"; break;
+		case Updater::Failed: status = "Não foi possível procurar: " + updater.error(); break;
+		default: break;
+	}
+	ui::rowNote(std::string("LANPlay ") + LP_VERSION + ", build " + std::to_string(LP_BUILD) + (status.empty() ? "" : "\n" + status));
+	if (ready) {
+		if (ui::rowAction(("Atualizar para a versão " + updater.version()).c_str(), "", "Fecha, troca os arquivos e abre de novo.")) installUpdate();
+		if (!updater.notes().empty()) ui::rowNote(updater.notes());
+	} else {
+		bool idle = updater.state() == Updater::UpToDate || updater.state() == Updater::Failed;
+		if (ui::rowAction("Procurar atualização", "", "O LANPlay também procura sozinho ao abrir e a cada meia hora.", idle)) updater.checkAgain();
+	}
+	ui::rowHeading("No Windows");
+	ui::rowToggle("Avisos do Windows", s.notifications, "Quando o console liga, um jogo abre ou uma atualização fica pronta.");
+	ui::rowToggle("Continuar na bandeja ao fechar", s.keepInTray, "Fechar a janela deixa o LANPlay perto do relógio.");
+	ui::rowHeading("Se algo der errado");
+	ui::rowToggle("Enviar o log quando travar", s.crashReports, "O log tem dados técnicos (PC, rede local, consoles e jogos), sem senhas nem contas. Desligado, o LANPlay pergunta.");
+	if (ui::rowAction("Enviar o log agora", "", "As duas últimas execuções, para investigar um problema.")) {
+		std::string folder = prefFolder();
+		sendLog("=== session-anterior.log ===\n" + readFile(folder + "session-anterior.log", 900 * 1024) +
+		        "\n=== session.log ===\n" + readFile(folder + "session.log", 900 * 1024), "manual", true);
+	}
+	ui::rowHeading("Sobre");
+	if (ui::rowAction("Ver o código", "GitHub", "O LANPlay é livre (AGPL-3.0): github.com/buzato/lanplay-windows")) SDL_OpenURL("https://github.com/buzato/lanplay-windows");
+	if (supportShown() && ui::rowAction("Pagar um café", "", "O LANPlay é gratuito.")) openSupport();
+	if (ui::rowAction("Sair do LANPlay", "", "Na tela inicial, o botão Menu também sai.")) quitLANPlay();
+	ui::rowNote("Dados e log em " + prefFolder() + "\nNúcleo chiaki-ng, vídeo FFmpeg, janela SDL3, interface Dear ImGui.");
+}
 
 static void settingsScreen() {
-	fullWindow("settings");
-	const ImGuiViewport *vp = ImGui::GetMainViewport();
-	float width = std::min(vp->Size.x - S(80), S(980)), left = (vp->Size.x - width) / 2;
 	Settings &s = app.store.settings;
 	Settings before = s;
-	bool wasFullscreen = s.fullscreen;
 	std::string accountBefore = app.store.accountIDBase64;
-
-	ImGui::SetCursorPos(ImVec2(left, S(28)));
-	ImGui::PushFont(app.bold, ImGui::GetStyle().FontSizeBase * 1.45f);
-	ImGui::TextUnformatted("Configurações");
-	ImGui::PopFont();
-	ImGui::SetCursorPosX(left);
-	if (quietButton("Voltar", S(180))) app.screen = Screen::Home;
-	ImGui::SetCursorPosX(left);
-	ImGui::BeginChild("tabs", ImVec2(width, 0));
-	if (ImGui::BeginTabBar("settingsTabs")) {
-		if (ImGui::BeginTabItem("Streaming")) {
-			ImGui::Dummy(ImVec2(0, S(6)));
-			sectionLabel("IMAGEM");
-			int res = s.resolution == 4 ? 1 : 0;
-			ImGui::SetNextItemWidth(S(360));
-			if (ImGui::Combo("Resolução", &res, "720p\0" "1080p\0")) s.resolution = res ? 4 : 3;
-			int fps = s.fps == 60 ? 1 : 0;
-			ImGui::SetNextItemWidth(S(360));
-			if (ImGui::Combo("Quadros por segundo", &fps, "30\0" "60\0")) s.fps = fps ? 60 : 30;
-			int mbps = s.bitrateKbps / 1000;
-			ImGui::SetNextItemWidth(S(360));
-			if (ImGui::SliderInt("Taxa de bits", &mbps, 5, 60, "%d Mbps")) s.bitrateKbps = mbps * 1000;
-			ImGui::Checkbox("HEVC (H.265): mais qualidade na mesma taxa", &s.hevc);
-			ImGui::Checkbox("Qualidade automática (a taxa acima vira o máximo; aprende o que a rede aguenta)", &s.autoQuality);
-			for (auto &c : app.store.consoles) {
-				if (!s.autoQuality || c.learnedKbps <= 0) continue;
-				ImGui::PushID(c.nickname.c_str());
-				ImGui::TextDisabled("   %s: %d Mbps nesta rede", c.nickname.c_str(), c.learnedKbps / 1000);
-				ImGui::SameLine();
-				if (ImGui::SmallButton("Esquecer")) { c.learnedKbps = 0; app.store.save(); }
-				ImGui::PopID();
-			}
-			ImGui::Dummy(ImVec2(0, S(6)));
-			sectionLabel("TELA");
-			ImGui::Checkbox("Tela cheia", &s.fullscreen);
-			ImGui::Checkbox("Sincronia vertical (sem cortes na imagem, mais latência)", &s.vsync);
-			ImGui::Checkbox("Mostrar a barra de status durante o jogo (escolha os campos na aba Painel)", &s.showStats);
-			ImGui::Checkbox("Vídeo direto na GPU (menos latência e bateria; desliga sozinho se o LANPlay fechar de repente com ele)", &s.directVideo);
-			ImGui::Checkbox("Áudio com menos atraso (direto no WASAPI do Windows, sem a fila do SDL)", &s.lowLatencyAudio);
-			ImGui::Checkbox("Voltar ao jogo quando o Ally acordar do repouso", &s.resumeAfterSleep);
-			ImGui::BeginDisabled(!app.enhancer.ready());
-			ImGui::Checkbox("Melhorar a imagem na GPU: escala Lanczos (720p → tela) e nitidez RCAS do FSR", &s.enhance);
-			if (s.enhance) {
-				ImGui::SetNextItemWidth(S(360));
-				ImGui::SliderFloat("Nitidez", &s.sharpness, 0.0f, 1.0f, "%.2f");
-			}
-			ImGui::EndDisabled();
-			if (!app.enhancer.ready()) ImGui::TextDisabled("   (indisponível neste Windows: veja o session.log)");
-			ImGui::Dummy(ImVec2(0, S(6)));
-			sectionLabel("HARDWARE DO ALLY");
-			{
-				int choice = s.powerMode < 0 ? 0 : s.powerMode == AllyPower::Silent ? 1 : s.powerMode == AllyPower::Performance ? 2 : 3;
-				ImGui::BeginDisabled(!app.allyPower);
-				ImGui::SetNextItemWidth(S(360));
-				if (ImGui::Combo("Modo durante o jogo", &choice, "Não mudar\0" "Silencioso (mais bateria)\0" "Desempenho\0" "Turbo\0"))
-					s.powerMode = choice == 0 ? -1 : choice == 1 ? AllyPower::Silent : choice == 2 ? AllyPower::Performance : AllyPower::Turbo;
-				ImGui::EndDisabled();
-				ImGui::TextDisabled(app.allyPower ? "   O modo de antes volta quando o jogo termina. Para streaming, Silencioso basta."
-				                                  : "   Disponível só no ROG Ally (driver ATKACPI da ASUS).");
-			}
-			ImGui::PushTextWrapPos(width - S(20));
-			ImGui::TextDisabled("Frame gen: o PS5 manda até 60 fps e a tela do Ally vai a %d Hz. Para 120 fps na tela, ligue o AMD "
-			                    "Fluid Motion Frames (AFMF) para o LANPlay no AMD Software / Armoury Crate; ele soma cerca de um "
-			                    "quadro de latência. Com a tela em 120 Hz e FreeSync, a sincronia vertical desligada fica sem cortes.",
-			                    app.displayHz ? app.displayHz : 120);
-			ImGui::PopTextWrapPos();
-			ImGui::Checkbox("Modo bateria: fora da tomada, 720p e até 15 Mbps", &s.batterySaver);
-			ImGui::Checkbox("Giroscópio do controle (quando ele tem)", &s.motion);
-			ImGui::Checkbox("Vibração háptica dos jogos de PS5 nos motores do Ally", &s.hapticRumble);
-			if (s.hapticRumble) {
-				ImGui::SetNextItemWidth(S(360));
-				ImGui::SliderFloat("Intensidade", &s.hapticStrength, 0.25f, 2.0f, "%.2fx");
-			}
-			ImGui::Checkbox("Wi-Fi em modo de streaming durante o jogo (sem economia de energia nem buscas em segundo plano)", &s.wifiTuning);
-			ImGui::Checkbox("DualSense pelo cabo USB: a vibração háptica do PS5 nos atuadores dele", &s.dualSenseHaptics);
-			ImGui::Checkbox("DualSense: gatilhos adaptativos dos jogos", &s.triggerEffects);
-			if (app.padIsDualSense)
-				ImGui::TextDisabled(app.dualSense.isOpen() ? "   DualSense conectado pelo cabo: háptico de verdade."
-				                                           : "   DualSense conectado (Bluetooth ou sem a saída de áudio): o háptico vira vibração.");
-			if (ImGui::Checkbox("Luzes do Ally com a cor do controle do PS5", &s.lights) && !s.lights)
-				app.lights.restore(s.lightColor);
-			if (s.lights) lightsSettings(s);
-			ImGui::Dummy(ImVec2(0, S(6)));
-			sectionLabel("CLIPES");
-			int clip = s.clipSeconds == 120 ? 3 : s.clipSeconds == 60 ? 2 : s.clipSeconds == 30 ? 1 : 0;
-			ImGui::SetNextItemWidth(S(360));
-			if (ImGui::Combo("Guardar os últimos", &clip, "Desligado\0" "30 segundos\0" "1 minuto\0" "2 minutos\0"))
-				s.clipSeconds = clip == 3 ? 120 : clip == 2 ? 60 : clip == 1 ? 30 : 0;
-			ImGui::TextDisabled("View + RB salva o clipe em Vídeos\\LANPlay; View + LB salva uma captura em Imagens\\LANPlay.");
-			ImGui::Dummy(ImVec2(0, S(6)));
-			sectionLabel("CONTROLES DO ALLY");
-			ImGui::TextDisabled("View + Menu: menu do LANPlay (sair, botão PS) · View + B: botão PS");
-			ImGui::TextDisabled("View + Y: barra de status · View + X: clique do touchpad");
-			ImGui::TextDisabled("View + A: microfone · View + LB: captura · View + RB: clipe");
-			ImGui::TextDisabled("View sozinho: Create · a tela de toque é o touchpad");
-			ImGui::EndTabItem();
-		}
-		if (ImGui::BeginTabItem("Conta PSN")) {
-			ImGui::Dummy(ImVec2(0, S(6)));
-			sectionLabel("ID DA CONTA (DO PAREAMENTO)");
-			static char account[32] = "";
-			static bool accountLoaded = false;
-			if (!accountLoaded) { SDL_strlcpy(account, app.store.accountIDBase64.c_str(), sizeof(account)); accountLoaded = true; }
-			ImGui::SetNextItemWidth(S(360));
-			if (ImGui::InputText("ID em base64", account, sizeof(account))) {
-				app.store.accountIDBase64 = account;
-				app.psn.setAccount(app.store.accountIDBase64);
-			}
-			ImGui::Dummy(ImVec2(0, S(6)));
-			sectionLabel("JOGO ABERTO (PSN)");
-			ImGui::PushTextWrapPos(width - S(20));
-			ImGui::TextDisabled("O PS5 não diz mais na rede qual jogo está aberto. Com a PSN conectada, o LANPlay "
-			                    "lê a sua presença para mostrar a capa e o nome do jogo. O acesso fica guardado "
-			                    "criptografado neste Windows.");
-			ImGui::PopTextWrapPos();
-			ImGui::PushTextWrapPos(width - S(20));
-			ImGui::TextDisabled("O mesmo npsso também liga o jogo pela internet: fora de casa, \"Jogar\" conecta pela PSN.");
-			ImGui::PopTextWrapPos();
-			bool presenceOn = app.psn.connected(), internetOn = app.remote.connected();
-			if (presenceOn || internetOn) {
-				ImGui::TextColored(presenceOn ? ImVec4(0.3f, 0.8f, 0.45f, 1) : ImVec4(0.6f, 0.6f, 0.6f, 1),
-				                   presenceOn ? "Jogo aberto: conectado" : "Jogo aberto: desligado");
-				ImGui::TextColored(internetOn ? ImVec4(0.3f, 0.8f, 0.45f, 1) : ImVec4(0.6f, 0.6f, 0.6f, 1),
-				                   internetOn ? "Jogar pela internet: conectado" : "Jogar pela internet: desligado");
-				PresenceGame g;
-				if (app.psn.presence(g)) ImGui::Text("Jogo aberto agora: %s", g.name.c_str());
-				else if (presenceOn) ImGui::TextDisabled("%s", app.psn.lastStatus().empty() ? "Nenhum jogo aberto." : app.psn.lastStatus().c_str());
-				if (quietButton("Desconectar")) { app.psn.disconnect(); app.remote.disconnect(); }
-			}
-			// The account ID the Remote Play login reports fills the pairing field when it is empty.
-			if (!app.psnBusy && app.store.accountIDBase64.empty() && !app.remote.accountID().empty()) {
-				app.store.accountIDBase64 = app.remote.accountID();
-				app.psn.setAccount(app.store.accountIDBase64);
-				accountLoaded = false;
-			}
-			if (!presenceOn || !internetOn) {
-				// The usual way: Sony's sign-in page in a LANPlay window; the npsso below stays as a fallback.
-				ImGui::BeginDisabled(app.psnBusy || LoginWindow::isOpen());
-				if (primaryButton(LoginWindow::isOpen() ? "Entrando…" : "Entrar na PSN", S(260))) {
-					void *hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(app.window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
-					if (app.store.settings.fullscreen) SDL_SetWindowFullscreen(app.window, false); // the sign-in window goes on top
-					LoginWindow::open(hwnd, [](const std::string &npsso, const std::string &remoteCode, const std::string &error) {
-						if (app.store.settings.fullscreen) SDL_SetWindowFullscreen(app.window, true);
-						if (npsso.empty()) { app.psnMessage = error; return; }
-						app.psnBusy = true;
-						app.psnMessage.clear();
-						if (app.psnWorker.joinable()) app.psnWorker.join();
-						app.psnWorker = std::thread([npsso, remoteCode] {
-							std::string a = app.psn.connect(npsso);
-							// The Remote Play page's code gives the token internet play needs; the npsso
-							// one only when the window was closed before that step.
-							std::string b = remoteCode.empty() ? app.remote.connect(npsso) : app.remote.connectWithCode(remoteCode);
-							app.psnMessage = a.empty() && b.empty() ? "Conectada." : !a.empty() ? a : b;
-							SDL_Log("Login PSN: jogo aberto %s, jogar pela internet %s", app.psn.connected() ? "conectado" : "desligado",
-							        app.remote.connected() ? "conectado" : "desligado");
-							app.psnBusy = false;
-						});
-					});
-				}
-				ImGui::EndDisabled();
-				ImGui::TextDisabled("Abre a página da Sony aqui mesmo (senha, código de verificação e o teclado de toque funcionam).");
-				ImGui::Dummy(ImVec2(0, S(4)));
-				if (ImGui::CollapsingHeader("Outra forma: colar o npsso")) {
-				ImGui::TextDisabled("1. Entre na conta PlayStation no navegador.");
-				ImGui::TextDisabled("2. Abra a página abaixo e copie o valor de \"npsso\" (ou o texto inteiro).");
-				if (quietButton("Abrir página do npsso")) SDL_OpenURL("https://ca.account.sony.com/api/v1/ssocookie");
-				ImGui::SetNextItemWidth(S(520));
-				ImGui::InputText("npsso", app.npsso, sizeof(app.npsso), ImGuiInputTextFlags_Password);
-				ImGui::BeginDisabled(app.psnBusy || !app.npsso[0]);
-				if (primaryButton(app.psnBusy ? "Conectando…" : "Conectar", S(220))) {
-					app.psnBusy = true;
-					app.psnMessage.clear();
-					if (app.psnWorker.joinable()) app.psnWorker.join();
-					std::string pasted = app.npsso;
-					SDL_memset(app.npsso, 0, sizeof(app.npsso));
-					app.psnWorker = std::thread([pasted] {
-						std::string a = app.psn.connect(pasted);
-						std::string b = app.remote.connect(pasted);
-						app.psnMessage = a.empty() && b.empty() ? "Conectada." : !a.empty() && !b.empty() ? a : (a.empty() ? b : a);
-						app.psnBusy = false;
-					});
-				}
-				ImGui::EndDisabled();
-				}
-				if (!app.psnBusy && !app.psnMessage.empty()) ImGui::TextDisabled("%s", app.psnMessage.c_str());
-			}
-			ImGui::EndTabItem();
-		}
-		if (ImGui::BeginTabItem("Controles")) {
-			ImGui::Dummy(ImVec2(0, S(6)));
-			sectionLabel("BOTÕES EXTRAS (M1/M2 DO ALLY, TECLAS, PÁS)");
-			ImGui::PushTextWrapPos(width - S(20));
-			ImGui::TextDisabled("Os botões traseiros do Ally não chegam aos jogos sozinhos. No Armoury Crate, em Controle → "
-			                    "Mapeamento de botões, configure M1 e M2 para uma tecla (por exemplo F13 e F14). Depois toque em "
-			                    "\"Adicionar\" aqui e aperte o botão.");
-			ImGui::PopTextWrapPos();
-			int remove = -1;
-			for (size_t i = 0; i < s.bindings.size(); i++) {
-				Binding &bnd = s.bindings[i];
-				ImGui::PushID(int(i));
-				ImGui::AlignTextToFramePadding();
-				ImGui::TextUnformatted(bindingName(bnd.kind, bnd.code).c_str());
-				ImGui::SameLine(S(280));
-				ImGui::SetNextItemWidth(S(300));
-				int a = bnd.action - 1;
-				std::string items;
-				for (int k = 1; k < ActCount; k++) { items += bindActionNames[k]; items += '\0'; }
-				if (ImGui::Combo("##action", &a, items.c_str())) bnd.action = a + 1;
-				ImGui::SameLine();
-				if (ImGui::SmallButton("Remover")) remove = int(i);
-				ImGui::PopID();
-			}
-			if (remove >= 0) s.bindings.erase(s.bindings.begin() + remove);
-			if (app.capturing) {
-				ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Aperte o botão ou a tecla agora… (Esc cancela)");
-			} else if (quietButton("Adicionar botão")) {
-				app.capturing = true;
-				app.capturedKind = -1;
-			}
-			if (app.capturedKind >= 0) { // a press came in: bind it (default: PS) or select the one it already has
-				bool exists = false;
-				for (auto &bnd : s.bindings) if (bnd.kind == app.capturedKind && bnd.code == app.capturedCode) exists = true;
-				if (!exists) s.bindings.push_back({app.capturedKind, app.capturedCode, s.bindings.empty() ? int(ActPS) : int(ActClip)});
-				app.capturedKind = -1;
-			}
-			ImGui::Dummy(ImVec2(0, S(8)));
-			sectionLabel("COMBOS FIXOS");
-			ImGui::TextDisabled("View + Menu: menu · View + B: botão PS · View + Y: barra de status · View + X: touchpad");
-			ImGui::TextDisabled("View + A: microfone · View + LB: captura · View + RB: clipe · View sozinho: Create");
-			ImGui::Dummy(ImVec2(0, S(8)));
-			sectionLabel("DUALSENSE NO ALLY");
-			ImGui::PushTextWrapPos(width - S(20));
-			ImGui::TextDisabled("Pareie o controle do PS5 no Bluetooth do Windows ou ligue pelo cabo: ele passa a ser o controle do "
-			                    "jogo. Create faz o papel do View nos combos (Create + Options abre o menu do LANPlay). PS, "
-			                    "touchpad, giroscópio, luz, gatilhos adaptativos e o botão de microfone funcionam direto. Pelo "
-			                    "cabo USB, a vibração háptica também.");
-			ImGui::PopTextWrapPos();
-			ImGui::EndTabItem();
-		}
-		if (ImGui::BeginTabItem("Perfis")) {
-			ImGui::Dummy(ImVec2(0, S(6)));
-			sectionLabel("PERFIS POR JOGO");
-			ImGui::PushTextWrapPos(width - S(20));
-			ImGui::TextDisabled("Cada jogo pode ter a própria resolução, quadros, taxa, modo do Ally, vibração e giroscópio. "
-			                    "Durante o jogo: View + Menu → \"Perfil deste jogo\". O LANPlay reconhece o jogo pela PSN "
-			                    "(Configurações → Conta PSN) ou quando ele é aberto pela Biblioteca.");
-			ImGui::PopTextWrapPos();
-			bool changed = false;
-			int remove = -1;
-			for (size_t i = 0; i < app.store.profiles.size(); i++) {
-				GameProfile &p = app.store.profiles[i];
-				ImGui::PushID(int(i));
-				std::string title = (p.name.empty() ? p.titleID : p.name) + "##profile";
-				if (ImGui::CollapsingHeader(title.c_str())) {
-					ImGui::Indent(S(12));
-					if (profileEditor(p)) changed = true;
-					if (ImGui::SmallButton("Apagar o perfil")) remove = int(i);
-					ImGui::Unindent(S(12));
-				}
-				ImGui::PopID();
-			}
-			if (remove >= 0) { app.store.profiles.erase(app.store.profiles.begin() + remove); changed = true; }
-			if (app.store.profiles.empty()) ImGui::TextDisabled("Nenhum perfil ainda.");
-			// Games from the PSN library that have no profile yet.
-			std::vector<std::pair<std::string, std::string>> games;
-			{
-				std::lock_guard<std::mutex> lg(app.libraryLock);
-				for (auto &x : app.library)
-					if (!x.titleID.empty() && !app.store.profileFor(x.titleID, x.name)) games.push_back({x.titleID, x.name});
-			}
-			if (!games.empty()) {
-				ImGui::Dummy(ImVec2(0, S(6)));
-				static int pick = 0;
-				pick = std::clamp(pick, 0, int(games.size()) - 1);
-				ImGui::SetNextItemWidth(S(420));
-				if (ImGui::BeginCombo("##newProfile", games[size_t(pick)].second.c_str())) {
-					for (int k = 0; k < int(games.size()); k++)
-						if (ImGui::Selectable(games[size_t(k)].second.c_str(), k == pick)) pick = k;
-					ImGui::EndCombo();
-				}
-				ImGui::SameLine();
-				if (quietButton("Criar perfil")) {
-					GameProfile p;
-					p.titleID = games[size_t(pick)].first;
-					p.name = games[size_t(pick)].second;
-					app.store.profiles.push_back(p);
-					changed = true;
-				}
-			} else {
-				ImGui::TextDisabled("Para criar um perfil antes de jogar, abra a Biblioteca uma vez (conta PSN conectada).");
-			}
-			if (changed) app.store.save();
-			ImGui::EndTabItem();
-		}
-		if (ImGui::BeginTabItem("Painel")) {
-			hudSettings(s, width);
-			ImGui::EndTabItem();
-		}
-		if (ImGui::BeginTabItem("Windows")) {
-			ImGui::Dummy(ImVec2(0, S(6)));
-			sectionLabel("AVISOS E BANDEJA");
-			ImGui::Checkbox("Avisos do Windows: console ligou, jogo aberto, atualização pronta", &s.notifications);
-			ImGui::Checkbox("Ao fechar a janela, continuar na bandeja (perto do relógio)", &s.keepInTray);
-			ImGui::Dummy(ImVec2(0, S(6)));
-			sectionLabel("ATALHO PARA JOGAR DIRETO");
-			ImGui::PushTextWrapPos(width - S(20));
-			ImGui::TextDisabled("Cria um atalho na área de trabalho que abre o LANPlay, acorda o console se precisar e "
-			                    "já conecta. No Armoury Crate: Biblioteca de jogos → Adicionar → escolha o atalho. "
-			                    "Na Steam: Adicionar um jogo não Steam.");
-			ImGui::PopTextWrapPos();
-			static std::string shortcutMessage;
-			for (size_t i = 0; i < app.store.consoles.size(); i++) {
-				const Console &c = app.store.consoles[i];
-				ImGui::PushID(int(i));
-				if (quietButton(("Criar atalho: Jogar no " + c.nickname).c_str())) {
-					std::string err = createDesktopShortcut("Jogar no " + c.nickname, "--jogar \"" + c.nickname + "\"",
-					                                        "LANPlay: conecta ao " + c.nickname);
-					shortcutMessage = err.empty() ? "Atalho criado na área de trabalho." : err;
-				}
-				ImGui::PopID();
-			}
-			if (app.store.consoles.empty()) ImGui::TextDisabled("Pareie um console primeiro.");
-			if (!shortcutMessage.empty()) ImGui::TextDisabled("%s", shortcutMessage.c_str());
-			ImGui::EndTabItem();
-		}
-		if (ImGui::BeginTabItem("Sobre")) {
-			ImGui::Dummy(ImVec2(0, S(6)));
-			ImGui::Text("LANPlay %s (build %d) para Windows", LP_VERSION, LP_BUILD);
-			switch (updater.state()) {
-				case Updater::Checking: ImGui::TextDisabled("Procurando atualização…"); break;
-				case Updater::Downloading: ImGui::TextDisabled("Baixando a versão %s…", updater.version().c_str()); break;
-				case Updater::Ready:
-					ImGui::TextColored(ImVec4(0.4f, 0.85f, 0.5f, 1), "A versão %s está pronta.", updater.version().c_str());
-					if (!updater.notes().empty()) ImGui::TextDisabled("%s", updater.notes().c_str());
-					if (primaryButton("Atualizar agora", S(240))) {
-						if (updater.apply(true)) { SDL_Event quit{}; quit.type = SDL_EVENT_QUIT; SDL_PushEvent(&quit); }
-					}
-					break;
-				case Updater::UpToDate:
-					ImGui::TextDisabled("Esta é a versão mais nova.");
-					if (quietButton("Procurar de novo")) updater.checkAgain();
-					break;
-				case Updater::Failed:
-					ImGui::TextDisabled("Não foi possível procurar atualização: %s", updater.error().c_str());
-					if (quietButton("Tentar de novo")) updater.checkAgain();
-					break;
-				default: break;
-			}
-			ImGui::Dummy(ImVec2(0, S(6)));
-			char *dir = SDL_GetPrefPath("Buzato", "LANPlay");
-			ImGui::TextDisabled("Dados e log: %s", dir ? dir : "");
-			ImGui::Checkbox("Enviar o log automaticamente quando o LANPlay travar", &s.crashReports);
-			ImGui::TextDisabled("O log tem dados técnicos (PC, rede local, consoles e jogos), sem senhas nem contas. Desligado, o LANPlay pergunta.");
-			if (quietButton("Enviar o log agora")) {
-				std::string folder = prefFolder();
-				sendLog("=== session-anterior.log ===\n" + readFile(folder + "session-anterior.log", 900 * 1024) +
-				        "\n=== session.log ===\n" + readFile(folder + "session.log", 900 * 1024), "manual", true);
-			}
-			SDL_free(dir);
-			ImGui::TextDisabled("Núcleo: chiaki-ng · vídeo: FFmpeg (D3D11VA) · janela: SDL3 · interface: Dear ImGui");
-			ImGui::TextDisabled("Código aberto (AGPL-3.0): github.com/buzato/lanplay-windows");
-			if (quietButton("Ver o código")) SDL_OpenURL("https://github.com/buzato/lanplay-windows");
-			if (supportShown()) {
-				ImGui::SameLine();
-				if (quietButton("Pagar um café")) openSupport();
-			}
-			ImGui::EndTabItem();
-		}
-		ImGui::EndTabBar();
+	screens::Bar bar = topBarState(3);
+	int category = settingsCategory;
+	int wanted = screens::settingsBegin({"Imagem", "Som e vibração", "Controles", "Luzes e energia", "Barra de status", "Perfis", "Clipes", "Conta PSN",
+	                                     "Consoles", "LANPlay"}, category, artFor(chosenGame), bar);
+	switch (category) {
+		case CatImage: imageRows(s); break;
+		case CatSound: soundRows(s); break;
+		case CatControls: controlRows(s); break;
+		case CatEnergy: energyRows(s); break;
+		case CatPanel: hudRows(s); break;
+		case CatProfiles: profilesRows(); break;
+		case CatClips: clipRows(s); break;
+		case CatPSN: accountRows(); break;
+		case CatConsoles: consoleRows(); break;
+		default: aboutRows(s); break;
 	}
-	ImGui::EndChild();
+	bool back = screens::settingsEnd();
+	if (category == CatPanel) drawHud(true);
+	if (settingsCategory == category) settingsCategory = wanted;
+	if (category != CatControls) app.capturing = false;
+	if (back && !app.capturing && app.screen == Screen::Settings) app.screen = Screen::Home;
+	if (app.screen == Screen::Settings) followTab(bar);
+
 	auto same = [](const Settings &a, const Settings &b) {
 		return a.resolution == b.resolution && a.fps == b.fps && a.bitrateKbps == b.bitrateKbps && a.hevc == b.hevc
 		       && a.vsync == b.vsync && a.showStats == b.showStats && a.fullscreen == b.fullscreen
@@ -2292,13 +2311,14 @@ static void settingsScreen() {
 		          });
 	};
 	if (!same(before, s) || accountBefore != app.store.accountIDBase64) app.store.save();
-	if (wasFullscreen != s.fullscreen) SDL_SetWindowFullscreen(app.window, s.fullscreen);
+	if (before.fullscreen != s.fullscreen) SDL_SetWindowFullscreen(app.window, s.fullscreen);
 	if (before.dualSenseHaptics != s.dualSenseHaptics && app.padIsDualSense) {
 		if (s.dualSenseHaptics) app.dualSense.open();
 		else app.dualSense.close();
 	}
-	ImGui::End();
 }
+
+// MARK: - Pairing
 
 static void onRegist(void *, int result, const LPRegisteredHost *host) {
 	std::lock_guard<std::mutex> g(app.registLock);
@@ -2307,22 +2327,6 @@ static void onRegist(void *, int result, const LPRegisteredHost *host) {
 }
 
 static void pairScreen() {
-	fullWindow("pair");
-	ImGui::TextUnformatted("Parear console");
-	ImGui::Separator();
-	ImGui::TextWrapped("1. No console: Configurações → Sistema → Uso remoto → Vincular dispositivo.\n"
-	                   "2. O ID da conta (base64, 12 caracteres) está no LANPlay do Mac em Configurações → Conta PSN.");
-	ImGui::Spacing();
-	ImGui::SetNextItemWidth(S(420));
-	ImGui::InputText("IP do console", app.pairHost, sizeof(app.pairHost));
-	ImGui::Checkbox("PS5 (desmarque para PS4)", &app.pairPS5);
-	if (app.pairAccount[0] == 0 && !app.store.accountIDBase64.empty())
-		SDL_strlcpy(app.pairAccount, app.store.accountIDBase64.c_str(), sizeof(app.pairAccount));
-	ImGui::SetNextItemWidth(S(420));
-	ImGui::InputText("ID da conta PSN", app.pairAccount, sizeof(app.pairAccount));
-	ImGui::SetNextItemWidth(S(240));
-	ImGui::InputText("Código de 8 dígitos", app.pairPin, sizeof(app.pairPin), ImGuiInputTextFlags_CharsDecimal);
-
 	int result;
 	LPRegisteredHost got;
 	{ std::lock_guard<std::mutex> g(app.registLock); result = app.registResult; got = app.registered; }
@@ -2340,60 +2344,68 @@ static void pairScreen() {
 			app.store.consoles.push_back(c);
 			app.store.accountIDBase64 = app.pairAccount;
 			app.store.save();
-			app.notice = "Pareado com " + c.nickname + ".";
+			homeConsole = app.store.consoles.size() - 1;
+			app.notice = "Pareado com " + c.nickname;
 			app.pairPin[0] = 0;
 			app.screen = Screen::Home;
-		} else {
-			app.notice = "O pareamento falhou: confira o código (ele muda a cada tentativa) e o ID da conta.";
+			return;
 		}
+		app.notice = "O pareamento falhou. Confira o código (ele muda a cada tentativa) e o ID da conta.";
 	}
+	if (app.pairAccount[0] == 0 && !app.store.accountIDBase64.empty())
+		SDL_strlcpy(app.pairAccount, app.store.accountIDBase64.c_str(), sizeof(app.pairAccount));
 
-	ImGui::Spacing();
-	if (app.regist) {
-		ImGui::Text("Pareando…");
-	} else {
-		if (!app.notice.empty()) ImGui::TextWrapped("%s", app.notice.c_str());
-		std::vector<uint8_t> account;
-		bool valid = base64Decode(app.pairAccount, account) && account.size() == 8 && SDL_strlen(app.pairPin) == 8
-		             && app.pairHost[0];
-		ImGui::BeginDisabled(!valid);
-		if (bigButton("Parear", S(220))) {
-			{ std::lock_guard<std::mutex> g(app.registLock); app.registResult = -1; }
-			app.regist = lp_regist_start(app.pairHost, app.pairPS5, account.data(), uint32_t(SDL_atoi(app.pairPin)),
-			                             onRegist, nullptr, nullptr);
-			if (!app.regist) app.notice = "Não foi possível iniciar o pareamento.";
-		}
-		ImGui::EndDisabled();
-		ImGui::SameLine();
-		if (bigButton("Voltar")) { app.notice.clear(); app.screen = Screen::Home; }
-	}
+	ui::beginScreen("pairBack", artFor(chosenGame), 0.12f);
 	ImGui::End();
+	screens::panelBegin("pair", "Parear um console", "No console: Configurações, Sistema, Uso remoto, Vincular dispositivo. Digite aqui o código de 8 dígitos que ele mostra.");
+	int kind = app.pairPS5 ? 0 : 1;
+	ui::rowInput("Código do console", app.pairPin, sizeof(app.pairPin), "", ImGuiInputTextFlags_CharsDecimal);
+	ui::rowInput("Endereço do console", app.pairHost, sizeof(app.pairHost));
+	if (ui::rowChoice("Tipo", kind, {"PS5", "PS4"})) app.pairPS5 = kind == 0;
+	ui::rowInput("ID da conta PSN", app.pairAccount, sizeof(app.pairAccount));
+	bool busy = app.regist != nullptr;
+	std::vector<uint8_t> account;
+	bool accountOK = base64Decode(app.pairAccount, account) && account.size() == 8;
+	bool valid = accountOK && SDL_strlen(app.pairPin) == 8 && app.pairHost[0];
+	if (!accountOK && ui::rowAction("Entrar na PSN para preencher o ID", LoginWindow::isOpen() || app.psnBusy ? "Entrando" : "", "", !LoginWindow::isOpen() && !app.psnBusy)) loginPSN();
+	if (!app.psnBusy && !accountOK && !app.remote.accountID().empty()) SDL_strlcpy(app.pairAccount, app.remote.accountID().c_str(), sizeof(app.pairAccount));
+	ImGui::Dummy(ImVec2(1, ui::U(8)));
+	bool cancel = false;
+	if (ui::button("doPair", busy ? "Pareando…" : "Parear", ui::Icon::None, valid && !busy, 0, 82) && valid && !busy) {
+		{ std::lock_guard<std::mutex> g(app.registLock); app.registResult = -1; }
+		app.notice.clear();
+		app.regist = lp_regist_start(app.pairHost, app.pairPS5, account.data(), uint32_t(SDL_atoi(app.pairPin)), onRegist, nullptr, nullptr);
+		if (!app.regist) app.notice = "Não foi possível iniciar o pareamento.";
+	}
+	ImGui::SameLine(0, ui::U(16));
+	if (ui::button("cancelPair", "Voltar", ui::Icon::None, false, 0, 82)) cancel = true;
+	if (!app.notice.empty()) { ImGui::Dummy(ImVec2(1, ui::U(6))); ui::rowNote(app.notice); }
+	if (screens::panelEnd()) cancel = true;
+	if (cancel && !busy) { app.notice.clear(); app.screen = Screen::Home; }
 }
 
 static void pinDialog(Stream &st) {
 	if (!app.pinDialog) return;
-	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-	ImGui::Begin("pin", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize);
-	ImGui::Text("O console pede o PIN de login");
-	ImGui::InputText("PIN", app.pin, sizeof(app.pin), ImGuiInputTextFlags_CharsDecimal);
-	if (bigButton("Enviar")) { st.setPin(app.pin); app.pinDialog = false; app.pin[0] = 0; }
-	ImGui::End();
+	screens::panelBegin("pin", "PIN de login", "O console pede o PIN do seu usuário para entrar.", 900);
+	ui::rowInput("PIN", app.pin, sizeof(app.pin), "", ImGuiInputTextFlags_CharsDecimal);
+	ImGui::Dummy(ImVec2(1, ui::U(8)));
+	if (ui::button("sendPin", "Enviar", ui::Icon::None, true, 0, 82)) { st.setPin(app.pin); app.pinDialog = false; app.pin[0] = 0; }
+	screens::panelEnd();
 }
 
 /// The console opened its keyboard: type here (the Windows touch keyboard comes up) and send.
 static void keyboardDialog(Stream &st) {
 	if (!app.keyboardOpen) return;
-	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-	ImGui::Begin("keyboard", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize);
-	ImGui::Text("O PS5 pediu um texto");
-	if (app.keyboardFocus) { ImGui::SetKeyboardFocusHere(); app.keyboardFocus = false; }
-	ImGui::SetNextItemWidth(S(560));
-	bool enter = ImGui::InputText("##text", app.keyboardText, sizeof(app.keyboardText), ImGuiInputTextFlags_EnterReturnsTrue);
+	screens::panelBegin("keyboard", "O console pediu um texto", "", 1100);
+	// Not on the first frame: opening the panel moves the focus itself and would cancel this.
+	if (app.keyboardFocus && !ImGui::IsWindowAppearing()) { ImGui::SetKeyboardFocusHere(); app.keyboardFocus = false; }
+	bool enter = ui::rowInput("Texto", app.keyboardText, sizeof(app.keyboardText), "", ImGuiInputTextFlags_EnterReturnsTrue);
 	if (ImGui::IsItemEdited()) st.keyboardText(app.keyboardText);
-	if (bigButton("Enviar", S(270)) || enter) { st.keyboardText(app.keyboardText); st.keyboardDone(true); app.keyboardOpen = false; }
-	ImGui::SameLine();
-	if (bigButton("Cancelar", S(270))) { st.keyboardDone(false); app.keyboardOpen = false; }
-	ImGui::End();
+	ImGui::Dummy(ImVec2(1, ui::U(8)));
+	if (ui::button("sendText", "Enviar", ui::Icon::None, true, 0, 82) || enter) { st.keyboardText(app.keyboardText); st.keyboardDone(true); app.keyboardOpen = false; }
+	ImGui::SameLine(0, ui::U(16));
+	if (ui::button("cancelText", "Cancelar", ui::Icon::None, false, 0, 82)) { st.keyboardDone(false); app.keyboardOpen = false; }
+	screens::panelEnd();
 }
 
 static void drawToast() {
@@ -2403,13 +2415,7 @@ static void drawToast() {
 		if (nowSeconds() > app.toastUntil) return;
 		text = app.toast;
 	}
-	const ImGuiViewport *vp = ImGui::GetMainViewport();
-	ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x / 2, vp->Pos.y + vp->Size.y - S(40)), ImGuiCond_Always, ImVec2(0.5f, 1));
-	ImGui::SetNextWindowBgAlpha(0.85f);
-	ImGui::Begin("toast", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
-	                               ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
-	ImGui::TextUnformatted(text.c_str());
-	ImGui::End();
+	screens::toast(text);
 }
 
 // MARK: - Status bar (View + Y): one line, the fields the user picked
@@ -2528,9 +2534,10 @@ static void drawHud(bool preview) {
 	const ImGuiViewport *vp = ImGui::GetMainViewport();
 	float h = ImGui::GetFontSize() * 0.9f + S(14);
 	bool bottom = app.store.settings.hudPosition == 1;
-	ImGui::SetNextWindowPos(ImVec2(vp->Pos.x, bottom ? vp->Pos.y + vp->Size.y - h : vp->Pos.y));
+	float y = preview ? vp->Size.y - ui::U(62) - h : bottom ? vp->Size.y - h : 0; // the preview sits above the hints
+	ImGui::SetNextWindowPos(ImVec2(vp->Pos.x, vp->Pos.y + y));
 	ImGui::SetNextWindowSize(ImVec2(vp->Size.x, h));
-	ImGui::SetNextWindowBgAlpha(0.62f);
+	ImGui::SetNextWindowBgAlpha(preview ? 1 : 0.62f);
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0);
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(16), S(7)));
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
@@ -2550,34 +2557,22 @@ static void drawHud(bool preview) {
 	ImGui::PopStyleVar(3);
 }
 
-/// Settings → Painel: what goes on the bar.
-static void hudSettings(Settings &s, float width) {
-	ImGui::Dummy(ImVec2(0, S(6)));
-	ImGui::Checkbox("Mostrar a barra durante o jogo (View + Y liga e desliga)", &s.showStats);
-	int pos = s.hudPosition;
-	ImGui::SetNextItemWidth(S(260));
-	if (ImGui::Combo("Posição", &pos, "No topo\0" "Embaixo\0")) s.hudPosition = pos;
+/// Settings → Barra de status: what goes on it.
+static void hudRows(Settings &s) {
+	ui::rowToggle("Mostrar durante o jogo", s.showStats, "Uma linha com o que você escolher. View + Y liga e desliga.");
+	ui::rowChoice("Posição", s.hudPosition, {"No topo", "Embaixo"});
 	uint32_t fields = hudFields();
 	for (const char *group : {"Bateria", "Sistema", "Jogo"}) {
-		ImGui::Dummy(ImVec2(0, S(4)));
-		std::string label = group;
-		for (auto &c : label) c = char(toupper((unsigned char)c));
-		sectionLabel(label.c_str());
-		int col = 0;
+		ui::rowHeading(group);
 		for (int f = 0; f < HudCount; f++) {
 			if (SDL_strcmp(hudInfo[f].group, group) != 0) continue;
-			if (col % 3) ImGui::SameLine(S(24) + (width - S(40)) / 3 * (col % 3));
 			bool on = fields & (1u << f);
-			if (ImGui::Checkbox(hudInfo[f].name, &on)) fields = on ? fields | (1u << f) : fields & ~(1u << f);
-			col++;
+			if (ui::rowToggle(hudInfo[f].name, on, "A prévia da barra aparece embaixo desta tela.")) fields = on ? fields | (1u << f) : fields & ~(1u << f);
 		}
 	}
-	s.hudFields = fields ? fields : (1u << HudClock); // never "nothing": 0 means the defaults
-	ImGui::Dummy(ImVec2(0, S(6)));
-	if (quietButton("Voltar ao padrão")) s.hudFields = 0;
-	ImGui::TextDisabled("Prévia na barra %s desta tela. Temperatura e consumo do processador dependem do que o Windows expõe neste aparelho.",
-	                    s.hudPosition == 1 ? "de baixo" : "do topo");
-	drawHud(true);
+	if (fields != hudFields()) s.hudFields = fields ? fields : (1u << HudClock); // never "nothing": 0 means the defaults
+	if (ui::rowAction("Voltar ao padrão")) s.hudFields = 0;
+	ui::rowNote("Temperatura e consumo do processador dependem do que o Windows informa neste aparelho.");
 }
 
 /// Ends the session only to start it again on the same console (lower bitrate, a profile's settings).
@@ -2704,42 +2699,27 @@ static void updateResume() {
 
 // MARK: - Game profiles (UI)
 
-static bool profileEditor(GameProfile &p) {
+static bool profileRows(GameProfile &p) {
 	bool changed = false;
-	int res = p.resolution == 3 ? 1 : p.resolution == 4 ? 2 : 0;
-	ImGui::SetNextItemWidth(S(320));
-	if (ImGui::Combo("Resolução", &res, "Como nas configurações\0" "720p\0" "1080p\0")) { p.resolution = res == 1 ? 3 : res == 2 ? 4 : 0; changed = true; }
-	int fps = p.fps == 30 ? 1 : p.fps == 60 ? 2 : 0;
-	ImGui::SetNextItemWidth(S(320));
-	if (ImGui::Combo("Quadros por segundo", &fps, "Como nas configurações\0" "30\0" "60\0")) { p.fps = fps == 1 ? 30 : fps == 2 ? 60 : 0; changed = true; }
-	bool ownRate = p.bitrateKbps > 0;
-	if (ImGui::Checkbox("Taxa de bits própria", &ownRate)) { p.bitrateKbps = ownRate ? app.store.settings.bitrateKbps : 0; changed = true; }
-	if (p.bitrateKbps > 0) {
-		int mbps = p.bitrateKbps / 1000;
-		ImGui::SetNextItemWidth(S(320));
-		if (ImGui::SliderInt("Taxa", &mbps, 5, 60, "%d Mbps")) { p.bitrateKbps = mbps * 1000; changed = true; }
-	}
-	int power = p.powerMode == -2 ? 0 : p.powerMode == -1 ? 1 : p.powerMode == AllyPower::Silent ? 2 : p.powerMode == AllyPower::Performance ? 3 : 4;
-	ImGui::BeginDisabled(!app.allyPower);
-	ImGui::SetNextItemWidth(S(320));
-	if (ImGui::Combo("Modo do Ally", &power, "Como nas configurações\0" "Não mudar\0" "Silencioso\0" "Desempenho\0" "Turbo\0")) {
-		static const int modes[5] = {-2, -1, AllyPower::Silent, AllyPower::Performance, AllyPower::Turbo};
-		p.powerMode = modes[std::clamp(power, 0, 4)];
+	const char *general = "Como no geral";
+	changed |= pickRow("Resolução", p.resolution, {0, 3, 4}, [&](int v) { return v == 0 ? std::string(general) : v == 3 ? std::string("720p") : std::string("1080p"); }, "Muda ao reconectar.");
+	changed |= pickRow("Quadros por segundo", p.fps, {0, 30, 60}, [&](int v) { return v ? std::to_string(v) : std::string(general); }, "Muda ao reconectar.");
+	std::vector<int> rates = kRates;
+	rates.insert(rates.begin(), 0);
+	changed |= pickRow("Taxa máxima", p.bitrateKbps, rates, [&](int v) { return v ? mbpsText(v) : std::string(general); }, "Muda ao reconectar.");
+	static const int modes[5] = {-2, -1, AllyPower::Silent, AllyPower::Performance, AllyPower::Turbo};
+	int power = 0;
+	for (int i = 0; i < 5; i++) if (modes[i] == p.powerMode) power = i;
+	if (ui::rowChoice("Modo do Ally", power, {general, "Não mudar", "Silencioso", "Desempenho", "Turbo"}, "", app.allyPower)) { p.powerMode = modes[power]; changed = true; }
+	int haptic = std::clamp(p.hapticRumble + 1, 0, 2);
+	if (ui::rowChoice("Vibração háptica", haptic, {general, "Desligada", "Ligada"})) { p.hapticRumble = haptic - 1; changed = true; }
+	int strength = int(std::lround(p.hapticStrength * 100));
+	if (pickRow("Intensidade da vibração", strength, {0, 25, 50, 75, 100, 125, 150, 175, 200}, [&](int v) { return v ? std::to_string(v) + "%" : std::string(general); }, "")) {
+		p.hapticStrength = float(strength) / 100;
 		changed = true;
 	}
-	ImGui::EndDisabled();
-	int haptic = std::clamp(p.hapticRumble + 1, 0, 2);
-	ImGui::SetNextItemWidth(S(320));
-	if (ImGui::Combo("Vibração háptica", &haptic, "Como nas configurações\0" "Desligada\0" "Ligada\0")) { p.hapticRumble = haptic - 1; changed = true; }
-	bool ownStrength = p.hapticStrength > 0;
-	if (ImGui::Checkbox("Intensidade própria", &ownStrength)) { p.hapticStrength = ownStrength ? app.store.settings.hapticStrength : 0; changed = true; }
-	if (p.hapticStrength > 0) {
-		ImGui::SetNextItemWidth(S(320));
-		if (ImGui::SliderFloat("Intensidade", &p.hapticStrength, 0.25f, 2.0f, "%.2fx")) changed = true;
-	}
 	int motion = std::clamp(p.motion + 1, 0, 2);
-	ImGui::SetNextItemWidth(S(320));
-	if (ImGui::Combo("Giroscópio", &motion, "Como nas configurações\0" "Desligado\0" "Ligado\0")) { p.motion = motion - 1; changed = true; }
+	if (ui::rowChoice("Giroscópio", motion, {general, "Desligado", "Ligado"})) { p.motion = motion - 1; changed = true; }
 	return changed;
 }
 
@@ -2756,100 +2736,139 @@ static void profileDialog() {
 		draftFor = key;
 	}
 	std::string name = app.sessionGame.empty() ? app.sessionTitle : app.sessionGame;
-	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-	ImGui::Begin("profile", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize);
-	ImGui::Text("Perfil de %s", name.c_str());
-	ImGui::TextDisabled("Vale sempre que este jogo estiver aberto. Imagem e taxa mudam ao reconectar.");
-	profileEditor(draft);
-	if (bigButton("Salvar", S(380))) {
+	enum { Nothing, Save, Remove, Close } act = Nothing;
+	screens::panelBegin("profile", "Perfil de " + name, "Vale sempre que este jogo estiver aberto. Imagem e taxa mudam ao reconectar.");
+	profileRows(draft);
+	ImGui::Dummy(ImVec2(1, ui::U(8)));
+	if (ui::button("saveProfile", "Salvar", ui::Icon::None, true, 0, 82)) act = Save;
+	ImGui::SameLine(0, ui::U(16));
+	if (existing) {
+		if (ui::button("removeProfile", "Apagar o perfil", ui::Icon::None, false, 0, 82)) act = Remove;
+		ImGui::SameLine(0, ui::U(16));
+	}
+	if (ui::button("closeProfile", "Voltar", ui::Icon::None, false, 0, 82)) act = Close;
+	if (screens::panelEnd() && act == Nothing) act = Close;
+	if (act == Nothing) return;
+	app.profileDialog = false;
+	if (act == Save) {
 		if (existing) *existing = draft;
 		else app.store.profiles.push_back(draft);
 		app.store.save();
-		app.profileDialog = false;
 		applySessionProfile(true);
-	}
-	ImGui::SetItemDefaultFocus();
-	if (existing && bigButton("Apagar o perfil", S(380))) {
+	} else if (act == Remove) {
 		for (size_t i = 0; i < app.store.profiles.size(); i++)
 			if (&app.store.profiles[i] == existing) { app.store.profiles.erase(app.store.profiles.begin() + i); break; }
 		app.store.save();
-		app.profileDialog = false;
 		applySessionProfile(false);
-		showToast("Perfil apagado: " + name + " volta às configurações gerais.");
+		showToast("Perfil apagado: " + name + " volta às configurações gerais");
 	}
-	if (bigButton("Voltar", S(380))) app.profileDialog = false;
-	ImGui::End();
+}
+
+static void gameMenu(Stream &st) {
+	enum { Nothing, Close, PS, Clip, Shot, Mic, Lower, WithProfile, NewRate, Profile, Leave, Rest } act = Nothing;
+	Settings &s = app.store.settings;
+	static int wantedKbps = 0;
+	screens::GameMenu v;
+	const Console *c = app.sessionIndex >= 0 && app.sessionIndex < int(app.store.consoles.size()) ? &app.store.consoles[size_t(app.sessionIndex)] : nullptr;
+	v.title = !app.sessionGame.empty() ? app.sessionGame : c ? c->nickname : "LANPlay";
+	bool charging;
+	int battery = batteryPercent(charging);
+	v.status = std::string(app.controllerOnly ? "Só controle há " : "Jogando há ") + duration(int(app.sessionPlayed)) + (battery >= 0 ? ", " + std::to_string(battery) + "% de bateria" : "");
+	const auto &n = app.shown;
+	v.network = n.net.rtt_ms > 0 ? comma(n.net.rtt_ms) + " ms" : "sem medida";
+	v.screen = n.avg > 0 ? comma(n.avg) + " ms" : "sem medida";
+	v.picture = app.controllerOnly ? "sem vídeo" : comma(n.net.bitrate_mbps, 0) + " Mbps";
+	v.console = !c || c->ps5 ? "PS5" : "PS4";
+	v.wire = st.viaInternet() ? ui::Wire::Away : ui::Wire::On;
+	WifiLink w = app.network.wifi();
+	v.wireLabel = st.viaInternet() ? "Internet" : w.connected && !w.band().empty() ? w.band() : "Em casa";
+	static double lastShown = 0;
+	if (nowSeconds() - lastShown > 1) wantedKbps = app.sessionKbps; // just opened
+	lastShown = nowSeconds();
+
+	screens::gameMenuBegin(v);
+	if (app.offerKbps > 0 && app.sessionIndex >= 0) {
+		// Low enough that 1080p would look worse than 720p at the same rate: drop the resolution too.
+		bool to720 = app.offerKbps <= 15000 && app.sessionResolution == 4;
+		if (ui::rowAction("Reconectar com menos perda", (to720 ? "720p, " : "") + mbpsText(app.offerKbps))) act = Lower;
+	}
+	if (app.profileOffer && app.sessionIndex >= 0 && ui::rowAction("Reconectar com o perfil do jogo")) act = WithProfile;
+	if (ui::rowAction("Botão PS", "View + B")) act = PS;
+	if (!app.controllerOnly) {
+		if (s.clipSeconds > 0 && ui::rowAction(("Salvar os últimos " + (s.clipSeconds < 60 ? std::to_string(s.clipSeconds) + " segundos" : s.clipSeconds == 60 ? std::string("60 segundos") : std::to_string(s.clipSeconds / 60) + " minutos")).c_str(), "View + RB")) act = Clip;
+		if (ui::rowAction("Capturar a tela", "View + LB")) act = Shot;
+		if (wantedKbps > 0) {
+			pickRow("Taxa máxima", wantedKbps, kRates, mbpsText, "");
+			if (wantedKbps != app.sessionKbps && ui::rowAction(("Reconectar com " + mbpsText(wantedKbps)).c_str())) act = NewRate;
+		}
+		if (s.enhance && app.enhancer.ready() && percentRow("Nitidez", s.sharpness, 0.05f, 0, 1, "")) app.store.save();
+	}
+	bool mic = st.microphone();
+	if (ui::rowToggle("Microfone", mic)) act = Mic;
+	if (ui::rowToggle("Barra de status", s.showStats)) app.store.save();
+	if (!app.sessionTitle.empty() && !app.controllerOnly && ui::rowAction("Perfil deste jogo", app.store.profileFor(app.sessionTitle, app.sessionGame) ? "Em uso" : "")) act = Profile;
+	int answer = screens::gameMenuEnd();
+	if (answer == 1) act = Close;
+	else if (answer == 2) act = Leave;
+	else if (answer == 3) act = Rest;
+
+	// The window is closed by now: what follows may end the session.
+	if (act == Nothing) return;
+	if (act == Mic) { runAction(ActMic); return; }
+	app.leaveDialog = false;
+	switch (act) {
+		case PS: app.psUntil = nowSeconds() + 0.12; break;
+		case Clip: saveClip(); break;
+		case Shot: app.screenshotPending = true; break;
+		case Lower: {
+			int index = app.sessionIndex, kbps = app.offerKbps;
+			bool to720 = kbps <= 15000 && app.sessionResolution == 4;
+			app.store.consoles[size_t(index)].learnedKbps = kbps; // remember it for next time too
+			app.store.save();
+			reconnectSession(kbps, to720 ? 3 : 0);
+			break;
+		}
+		case NewRate: {
+			int kbps = wantedKbps, resolution = app.sessionResolution;
+			s.bitrateKbps = std::max(s.bitrateKbps, kbps);
+			app.store.save();
+			reconnectSession(kbps, resolution);
+			break;
+		}
+		case WithProfile: reconnectSession(0, 0); break;
+		case Profile: app.profileDialog = true; break;
+		case Leave: endStream(false); break;
+		case Rest: endStream(true); break;
+		default: break;
+	}
 }
 
 static void streamOverlay() {
 	Stream &st = *app.stream;
+	if (st.phase() == Stream::Connecting && !app.pinDialog) {
+		const Console c = app.store.consoles[size_t(std::clamp(app.sessionIndex, 0, int(app.store.consoles.size()) - 1))];
+		std::string id = !app.sessionTitle.empty() ? app.sessionTitle : !app.relaunchTitle.empty() ? app.relaunchTitle : c.lastTitleID;
+		std::string name = !app.sessionGame.empty() ? app.sessionGame : sameTitle(id, c.lastTitleID) ? c.lastGame : "";
+		if (connectingScreen("", true, app.controllerOnly ? "Só controle" : name, id, c,
+		                     st.viaInternet() ? "Abrir o caminho pela PSN leva alguns segundos." : "")) {
+			SDL_Log("Conexão cancelada em \"Cancelar\"");
+			app.resume.internetUntil = 0; // giving up also stops the retries after sleep
+			app.leaveDialog = false;
+			endStream(false);
+		}
+		return;
+	}
+	connectSteps.clear();
 	// The console asks for the PIN before the session counts as connected.
 	pinDialog(st);
 	keyboardDialog(st);
-	if (st.phase() == Stream::Connecting && !app.pinDialog) {
-		ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-		ImGui::Begin("connecting", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize);
-		ImGui::Text(st.viaInternet() ? "Conectando pela internet (PSN)…" : "Conectando…");
-		if (st.viaInternet()) ImGui::TextDisabled("Abrir o caminho pela PSN leva alguns segundos.");
-		if (bigButton("Desistir")) {
-			SDL_Log("Conexão cancelada em \"Desistir\"");
-			app.resume.internetUntil = 0; // giving up also stops the retries after sleep
-			app.leaveDialog = false, endStream(false);
-		}
-		ImGui::End();
-		return;
-	}
-	if (app.controllerOnly) {
-		ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-		ImGui::Begin("controllerOnly", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-		                                       ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing);
-		ImGui::Text("Só controle: o Ally é o controle do console.");
-		ImGui::TextDisabled("View + Menu abre o menu para sair.");
-		ImGui::End();
+	if (app.controllerOnly && !app.leaveDialog && !app.pinDialog && !app.keyboardOpen) {
+		screens::panelBegin("controllerOnly", "O Ally é o controle do console", "O jogo aparece na TV. View + Menu abre o menu para sair.", 900);
+		screens::panelEnd();
 	}
 	if (app.store.settings.showStats) drawHud(false);
 	profileDialog();
-	if (app.leaveDialog) {
-		ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-		ImGui::Begin("leave", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize);
-		ImGui::Text("LANPlay");
-		ImGui::TextDisabled("O jogo continua aberto no console se você só sair.");
-		if (bigButton("Continuar jogando", S(380))) app.leaveDialog = false;
-		ImGui::SetItemDefaultFocus();
-		if (bigButton("Botão PS (tela inicial do PS5)", S(380))) { app.leaveDialog = false; app.psUntil = nowSeconds() + 0.12; }
-		if (app.offerKbps > 0 && app.sessionIndex >= 0) {
-			// Low enough that 1080p would look worse than 720p at the same rate: drop the resolution too.
-			bool to720 = app.offerKbps <= 15000 && app.sessionResolution == 4;
-			std::string label = std::string("Reconectar ") + (to720 ? "em 720p " : "") + "a " + std::to_string(app.offerKbps / 1000) + " Mbps (menos perda)";
-			if (bigButton(label.c_str(), S(380))) {
-				int index = app.sessionIndex, kbps = app.offerKbps;
-				app.leaveDialog = false;
-				app.store.consoles[index].learnedKbps = kbps; // remember it for next time too
-				app.store.save();
-				reconnectSession(kbps, to720 ? 3 : 0);
-				ImGui::End();
-				return;
-			}
-		}
-		if (app.profileOffer && app.sessionIndex >= 0 && bigButton("Reconectar com o perfil do jogo", S(380))) {
-			app.leaveDialog = false;
-			reconnectSession(0, 0);
-			ImGui::End();
-			return;
-		}
-		if (!app.sessionTitle.empty() && !app.controllerOnly) {
-			std::string label = "Perfil deste jogo (" + (app.sessionGame.empty() ? app.sessionTitle : app.sessionGame) + ")";
-			if (label.size() > 60) { // cut on a character boundary (names have accents)
-				size_t cut = 57;
-				while (cut > 0 && (label[cut] & 0xC0) == 0x80) cut--;
-				label = label.substr(0, cut) + "…)";
-			}
-			if (bigButton(label.c_str(), S(380))) { app.leaveDialog = false; app.profileDialog = true; }
-		}
-		if (bigButton("Sair", S(380))) { app.leaveDialog = false; endStream(false); ImGui::End(); return; }
-		if (bigButton("Sair e pôr o console em repouso", S(380))) { app.leaveDialog = false; endStream(true); ImGui::End(); return; }
-		ImGui::End();
-	}
+	if (app.leaveDialog) gameMenu(st);
 }
 
 // MARK: - Rumble
@@ -3266,6 +3285,10 @@ static void endOtherCopies(DWORD onlyId) {
 }
 static const char *startupNote = nullptr; // logged once the log file is open
 
+#ifdef LANPLAY_TOUR
+#include "../tools/tour/tour.inc"
+#endif
+
 int main(int argc, char **argv) {
 	std::vector<std::string> argList(argv + 1, argv + argc);
 	std::string args;
@@ -3433,6 +3456,9 @@ int main(int argc, char **argv) {
 	if (!app.bold) app.bold = app.semibold;
 	io.FontDefault = app.regular;
 	style.FontSizeBase = 22.0f;
+	ui::fonts = {app.regular, app.semibold, app.bold, app.bold};
+	io.ConfigErrorRecoveryEnableAssert = false; // a slip in the interface is logged, never the end of a game
+	io.ConfigErrorRecoveryEnableTooltip = false;
 	ImGui_ImplSDL3_InitForSDLRenderer(app.window, app.renderer);
 	ImGui_ImplSDLRenderer3_Init(app.renderer);
 
@@ -3444,6 +3470,7 @@ int main(int argc, char **argv) {
 	Resume::start();
 	app.network.start();
 	app.psn.load();
+	if (app.psn.connected()) loadLibraryCache();
 	app.psn.startPresence(app.store.accountIDBase64);
 	app.remote.load();
 	SDL_Log("Jogar pela internet (PSN): %s", app.remote.connected() ? "conectado" : "desligado");
@@ -3456,7 +3483,7 @@ int main(int argc, char **argv) {
 		app.allyPower = mode >= 0;
 		const SDL_DisplayMode *dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(app.window));
 		app.displayHz = dm ? int(dm->refresh_rate + 0.5f) : 0;
-		SDL_Log("Tela: %dx%d a %d Hz · modo do Ally: %s", dm ? dm->w : 0, dm ? dm->h : 0, app.displayHz,
+		SDL_Log("Tela: %dx%d a %d Hz (%s) · modo do Ally: %s", dm ? dm->w : 0, dm ? dm->h : 0, app.displayHz, SDL_GetRendererName(app.renderer),
 		        app.allyPower ? AllyPower::name(mode) : "indisponível");
 	}
 	app.monitor.start(); // the Ally's RGB rings, over HID (Dynamic Lighting crashed unpackaged apps)
@@ -3475,7 +3502,7 @@ int main(int argc, char **argv) {
 		SDL_Event e;
 		bool streaming = app.screen == Screen::Stream && app.stream;
 		// Menus wait for input; a session polls so each frame is shown the moment it is decoded.
-		if (!streaming) SDL_WaitEventTimeout(nullptr, 100); // wakes on input; the event stays queued for the loop below
+		if (!streaming) SDL_WaitEventTimeout(nullptr, ui::animating() ? 1 : 100); // wakes on input; the event stays queued for the loop below
 		while (SDL_PollEvent(&e)) {
 			// Settings → Controles is waiting for a press: that press is the new binding, not UI input.
 			if (app.capturing && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)) {
@@ -3486,6 +3513,9 @@ int main(int argc, char **argv) {
 				continue;
 			}
 			ImGui_ImplSDL3_ProcessEvent(&e);
+			if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP || e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP
+			    || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP || e.type == SDL_EVENT_MOUSE_WHEEL)
+				ui::keepAnimating(); // the answer to a press takes a few frames
 			switch (e.type) {
 				case SDL_EVENT_QUIT: SDL_Log("Fechando: pedido de saída"); running = false; break;
 				case SDL_EVENT_GAMEPAD_ADDED: gamepadAdded(e.gdevice.which); break;
@@ -3597,8 +3627,21 @@ int main(int argc, char **argv) {
 		}
 
 		ImGui_ImplSDLRenderer3_NewFrame();
+		{ // a button being captured in the settings is not input for the screen, until it is released
+			static bool deaf = false;
+			bool held = false;
+			for (int b = 0; app.gamepad && b < SDL_GAMEPAD_BUTTON_COUNT; b++) held |= SDL_GetGamepadButton(app.gamepad, SDL_GamepadButton(b));
+			bool now = app.capturing || (deaf && held);
+			if (now != deaf) {
+				deaf = now;
+				if (deaf) ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_Manual, nullptr, 0);
+				else ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoFirst);
+			}
+		}
 		ImGui_ImplSDL3_NewFrame();
 		ImGui::NewFrame();
+		app.art.frame();
+		ui::frame(currentPalette());
 		SDL_SetRenderDrawColor(app.renderer, 0, 0, 0, 255);
 		// Direct video: SDL and the decoder thread share one D3D11 context; draw only while holding
 		// the decoder's lock (the AMD driver crashed when both ran at once).
@@ -3622,6 +3665,9 @@ int main(int argc, char **argv) {
 		drawToast();
 		ImGui::Render();
 		ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), app.renderer);
+#ifdef LANPLAY_TOUR
+		tourFrame();
+#endif
 		SDL_RenderPresent(app.renderer);
 		if (app.lockedStream) { app.lockedStream->video.unlockDevice(); app.lockedStream = nullptr; }
 		if (app.stream) {

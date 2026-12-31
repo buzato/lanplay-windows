@@ -29,6 +29,15 @@ Nunca publique um build que não compilou ou que você sabe estar quebrado. Para
 publicação, republique o código anterior: o script sempre gera um número de build novo, e o app
 só aceita um número maior que o seu.
 
+## Testar as telas
+
+- `src/ui.*` (kit) e `src/screens.*` (telas a partir de dados simples) não usam Windows:
+  `tools/preview/run.sh <capas> <saída>` desenha tudo no Mac e confere a navegação pelo controle.
+  Rode depois de mexer nas telas. As capas de jogos ficam fora do repositório.
+- `scripts/tour.sh` compila uma versão de teste que passeia pelas telas no Windows e grava imagens
+  em `%APPDATA%\Buzato\LANPlay-teste`, sem tocar nos dados do LANPlay instalado. Dá para rodar no
+  Ally por SSH (nessa sessão o renderer é OpenGL e os sensores de movimento não mandam leituras).
+
 ## Chave de assinatura
 
 - A chave privada fica só em `~/.config/lanplay/update-signing-key.pem` (chmod 600).

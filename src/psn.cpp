@@ -320,7 +320,7 @@ static void addPurchased(const std::string &token, std::vector<LibraryGame> &out
 bool Psn::library(std::vector<LibraryGame> &out, std::string &error) {
 	out.clear();
 	std::string token = validToken();
-	if (token.empty()) { error = "Entre na PSN em Configurações → Conta PSN."; return false; }
+	if (token.empty()) { error = "Entre na PSN em Ajustes, Conta PSN."; return false; }
 	for (int offset = 0; offset < 600 && !stop; offset += 200) {
 		HttpResponse r = httpGet("https://m.np.playstation.com/api/gamelist/v2/users/me/titles?categories=ps4_game,ps5_native_game"
 		                         "&limit=200&offset=" + std::to_string(offset), {"Authorization: Bearer " + token});

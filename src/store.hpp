@@ -76,6 +76,7 @@ struct Store {
 	std::vector<Console> consoles;
 	Settings settings;
 	std::vector<GameProfile> profiles;
+	std::vector<std::string> favorites; // title IDs
 	std::string accountIDBase64;
 	int sessionsPlayed = 0;       // games started, for the one-time "buy a coffee" note
 	bool supportAsked = false;    // that note was shown and answered

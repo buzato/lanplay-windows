@@ -48,7 +48,7 @@ void Stream::start(const Console &console, const Settings &settings, const std::
 			// Through PSN: an access token and the console's device id on the account.
 			std::string failure;
 			token = internet->validToken();
-			if (token.empty()) failure = "A conta PSN do Remote Play não está conectada (Configurações → Conta PSN).";
+			if (token.empty()) failure = "A conta PSN do Remote Play não está conectada (Ajustes, Conta PSN).";
 			else if (!internet->deviceID(c, token, cfg.psn_duid, failure) && failure.empty()) failure = "Console não encontrado na PSN.";
 			if (!failure.empty()) {
 				SDL_Log("A conexão pela internet não começou: %s", failure.c_str());

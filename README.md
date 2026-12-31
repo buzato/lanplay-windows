@@ -16,14 +16,16 @@ pensado para o **ROG Ally X**, mas roda em qualquer PC com Windows 10/11 de 64 b
    Na primeira vez o Windows pergunta sobre o firewall: permita em **redes privadas**, senão o
    app não acha o console. Depois disso o LANPlay se atualiza sozinho.
 2. **Parear:** no PS5, Configurações → Sistema → Uso remoto → Vincular dispositivo. No LANPlay,
-   escolha o console em "Encontrados na rede" (ou "Parear console" e digite o IP) e digite o
+   a tela inicial já oferece "Parear" com o console que respondeu (ou digite o endereço) e pede o
    código de 8 dígitos. O **ID da conta PSN** é preenchido ao "Entrar na PSN" (passo 4).
-3. **Jogar:** "Jogar" conecta; "Acordar e jogar" liga o console em repouso e conecta.
-4. **Conta PSN:** em Configurações → Conta PSN, "Entrar na PSN" abre a página da Sony numa janela do
+3. **Jogar:** a tela inicial mostra o último jogo e os recentes. "Continuar jogando" conecta,
+   "Abrir e jogar" abre o jogo escolhido no PS5 e conecta, "Acordar e jogar" liga o console antes.
+   Em **Biblioteca** ficam todos os seus jogos, inclusive os comprados que você nunca abriu, com
+   busca e favoritos.
+4. **Conta PSN:** em Ajustes → Conta PSN, "Entrar na PSN" abre a página da Sony numa janela do
    LANPlay. Isso preenche o ID da conta, liga a capa do jogo aberto, a biblioteca e o jogo pela
-   internet (colar o npsso continua como alternativa). **Fora de casa:** em Configurações → Conta PSN, cole o npsso uma vez. Ele liga a capa do jogo
-   aberto e o jogo pela internet: longe da rede de casa, o botão vira "Jogar pela internet".
-5. **Atalho:** Configurações → Windows → "Criar atalho" põe na área de trabalho um atalho que já
+   internet (colar o npsso continua como alternativa). **Fora de casa:** longe da rede de casa, o botão vira "Jogar pela internet".
+5. **Atalho:** Ajustes → Consoles → "Criar atalho para jogar direto" põe na área de trabalho um atalho que já
    conecta (`LANPlay.exe --jogar "PS5-126"`). Dá para adicionar no Armoury Crate ou na Steam.
 
 ## Controles do Ally no jogo
@@ -36,33 +38,34 @@ pensado para o **ROG Ally X**, mas roda em qualquer PC com Windows 10/11 de 64 b
 | View + Menu | menu do LANPlay: continuar, botão PS, sair, sair e pôr em repouso |
 | View + B | botão PS |
 | View + X | clique do touchpad |
-| View + Y | mostra/esconde o painel de latência |
+| View + Y | mostra/esconde a barra de status |
 | View + A | liga/desliga o microfone do Ally |
 | View + LB | captura de tela (Imagens\LANPlay) |
 | View + RB | salva o clipe dos últimos 30 s, 1 ou 2 min (Vídeos\LANPlay) |
 | Tocar na tela | dedo no touchpad |
 | Esc / F1 (teclado) | sair / painel |
 
-Botões extras: em Configurações → Controles, "Adicionar botão" e aperte o botão. M1/M2 do Ally
+Botões extras: em Ajustes → Controles, "Adicionar botão" e aperte o botão. M1/M2 do Ally
 precisam antes virar uma tecla no Armoury Crate (por exemplo F13/F14). Ações: botão PS, Create,
 touchpad, Options, L3, R3, clipe, captura, microfone, menu e barra de status.
 
 Quando o PS5 abre o teclado dele, o LANPlay mostra uma caixa de texto com o teclado de toque do
-Windows. O giroscópio vai para o console quando o controle tem sensor que o SDL lê.
+Windows. O giroscópio do próprio Ally vai para o console (Ajustes → Controles); com um
+DualSense ligado, vale o dele.
 
 ## Luzes do Ally
 
 A cor que o jogo pede para a light bar do DualSense vai para os anéis RGB dos analógicos do Ally,
 escrita direto no controle do Ally (os mesmos comandos "Aura" que o Handheld Companion usa):
 azul padrão, a cor do jogador, vermelho com pouca vida… Ao sair do jogo, volta a sua cor
-(Configurações → Streaming, com um teste vermelho/verde/azul). Se o Armoury Crate trocar a cor de
+(Ajustes → Luzes e energia, com um teste vermelho/verde/azul). Se o Armoury Crate trocar a cor de
 volta, deixe o efeito dele em Estático. A Iluminação dinâmica do Windows foi tentada antes, mas o
 Windows encerrava o app (0x80073CFB): ela só atende apps empacotados.
 
 ## Bandeja e avisos
 
 O LANPlay fica na bandeja (perto do relógio) enquanto está aberto, com "Jogar no …" no menu. Ele
-avisa quando o console liga, quando um jogo abre e quando há atualização. Em Configurações →
+avisa quando o console liga, quando um jogo abre e quando há atualização. Em Ajustes →
 Windows dá para fechar a janela e deixá-lo na bandeja.
 
 ## Launchers (Winhanced e outros)
@@ -83,7 +86,7 @@ recebida fica no session.log (sem senhas).
 
 - **Melhorar a imagem (GPU):** duas passadas de shader no próprio D3D11 do app: escala Lanczos-2
   quando o stream é menor que a tela (720p → 1080p) e a nitidez RCAS do FSR 1 da AMD (desfaz o
-  borrado da compressão sem criar halos). Liga em Configurações → Streaming, com controle de nitidez.
+  borrado da compressão sem criar halos). Liga em Ajustes → Imagem, com controle de nitidez.
 - **Modo do Ally durante o jogo:** Silencioso/Desempenho/Turbo pelo driver ATKACPI da ASUS (o
   mesmo caminho do Handheld Companion); o modo de antes volta no fim. Silencioso basta para streaming.
 - **Frame gen:** o PS5 manda até 60 fps; para 120 fps na tela de 120 Hz use o AMD Fluid Motion Frames
@@ -101,7 +104,7 @@ mais) e, no meio do jogo, se a rede perder quadros por 10 s, oferece "Reconectar
 O painel mostra **Chegada→tela** (do quadro chegar da rede até ser apresentado), a
 decodificação e se ela é na GPU (D3D11VA) ou na CPU. O mesmo aparece a cada 5 s no log:
 `%APPDATA%\Buzato\LANPlay\session.log`. A sincronia vertical vem desligada (menor latência;
-a imagem pode rasgar em cenas rápidas) e pode ser ligada em Configurações.
+a imagem pode rasgar em cenas rápidas) e pode ser ligada em Ajustes.
 
 ## Compilar (no Mac)
 
@@ -114,6 +117,10 @@ scripts/build-deps.sh   # uma vez: dependências, libchiaki e a ponte
 scripts/build.sh        # o app, em dist/LANPlay
 ```
 
+Para ver e testar as telas sem jogar: `tools/preview/run.sh <pasta de capas> <saída>` desenha tudo
+no Mac com dados de exemplo e confere a navegação, e `scripts/tour.sh` monta uma versão que passeia
+sozinha pelas telas no Windows, com pasta de dados própria (`%APPDATA%\Buzato\LANPlay-teste`).
+
 As fontes das dependências ficam em `deps/downloads`, conferidas por SHA-256 antes do uso.
 
 ## Privacidade
@@ -122,12 +129,12 @@ As fontes das dependências ficam em `deps/downloads`, conferidas por SHA-256 an
   os servidores da Sony.
 - O LANPlay não manda nada para outro lugar sem você pedir. Se ele fechar de repente, a tela
   inicial pergunta se você quer enviar o log (dados técnicos: PC, rede local, consoles e jogos,
-  sem senhas nem contas). Dá para deixar o envio automático em Configurações.
+  sem senhas nem contas). Dá para deixar o envio automático em Ajustes.
 - As atualizações vêm das releases deste repositório e só são instaladas com a assinatura do projeto.
 
 ## Apoiar
 
-O LANPlay é gratuito. Se ele te ajuda, dá para pagar um café pelo botão em Configurações.
+O LANPlay é gratuito. Se ele te ajuda, dá para pagar um café pelo botão em Ajustes.
 Avisos de bug e ideias são bem-vindos nas [issues](https://github.com/buzato/lanplay-windows/issues).
 
 ## Licença
