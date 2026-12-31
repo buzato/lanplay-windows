@@ -14,6 +14,10 @@ static double clockNow() {
 	return double(c.QuadPart) / double(f.QuadPart);
 }
 
+static const PROPERTYKEY kTurn[3] = {SENSOR_DATA_TYPE_ANGULAR_VELOCITY_X_DEGREES_PER_SECOND, SENSOR_DATA_TYPE_ANGULAR_VELOCITY_Y_DEGREES_PER_SECOND,
+                                     SENSOR_DATA_TYPE_ANGULAR_VELOCITY_Z_DEGREES_PER_SECOND};
+static const PROPERTYKEY kPull[3] = {SENSOR_DATA_TYPE_ACCELERATION_X_G, SENSOR_DATA_TYPE_ACCELERATION_Y_G, SENSOR_DATA_TYPE_ACCELERATION_Z_G};
+
 static ISensor *firstOf(ISensorManager *manager, REFSENSOR_TYPE_ID type) {
 	ISensorCollection *all = nullptr;
 	if (FAILED(manager->GetSensorsByType(type, &all)) || !all) return nullptr;
@@ -32,7 +36,7 @@ static ISensor *firstOf(ISensorManager *manager, REFSENSOR_TYPE_ID type) {
 }
 
 /// As often as the sensor allows (10 ms on the Ally X).
-static ULONG setInterval(ISensor *s) {
+static ULONG setInterval(ISensor *s, const PROPERTYKEY keys[3], double smallest) {
 	ULONG ms = 10;
 	PROPVARIANT v;
 	PropVariantInit(&v);
@@ -41,7 +45,24 @@ static ULONG setInterval(ISensor *s) {
 	IPortableDeviceValues *in = nullptr, *out = nullptr;
 	if (SUCCEEDED(CoCreateInstance(CLSID_PortableDeviceValues, nullptr, CLSCTX_INPROC_SERVER, IID_IPortableDeviceValues, (void **)&in)) && in) {
 		in->SetUnsignedIntegerValue(SENSOR_PROPERTY_CURRENT_REPORT_INTERVAL, ms);
-		s->SetProperties(in, &out);
+		// By default Windows skips readings that barely changed; slow, careful aiming is made of those.
+		IPortableDeviceValues *change = nullptr;
+		if (SUCCEEDED(CoCreateInstance(CLSID_PortableDeviceValues, nullptr, CLSCTX_INPROC_SERVER, IID_IPortableDeviceValues, (void **)&change)) && change) {
+			PROPVARIANT v;
+			PropVariantInit(&v);
+			v.vt = VT_R8;
+			v.dblVal = smallest;
+			for (int i = 0; i < 3; i++) change->SetValue(keys[i], &v);
+			in->SetIPortableDeviceValuesValue(SENSOR_PROPERTY_CHANGE_SENSITIVITY, change);
+			change->Release();
+		}
+		HRESULT hr = s->SetProperties(in, &out);
+		if (FAILED(hr)) { // without the sensitivity, then
+			in->Clear();
+			in->SetUnsignedIntegerValue(SENSOR_PROPERTY_CURRENT_REPORT_INTERVAL, ms);
+			if (out) { out->Release(); out = nullptr; }
+			s->SetProperties(in, &out);
+		}
 		if (out) out->Release();
 		in->Release();
 	}
@@ -92,11 +113,8 @@ public:
 	STDMETHODIMP OnEvent(ISensor *, REFGUID, IPortableDeviceValues *) override { return S_OK; }
 	STDMETHODIMP OnLeave(REFSENSOR_ID) override { return S_OK; }
 	STDMETHODIMP OnDataUpdated(ISensor *, ISensorDataReport *report) override {
-		static const PROPERTYKEY gk[3] = {SENSOR_DATA_TYPE_ANGULAR_VELOCITY_X_DEGREES_PER_SECOND, SENSOR_DATA_TYPE_ANGULAR_VELOCITY_Y_DEGREES_PER_SECOND,
-		                                  SENSOR_DATA_TYPE_ANGULAR_VELOCITY_Z_DEGREES_PER_SECOND};
-		static const PROPERTYKEY ak[3] = {SENSOR_DATA_TYPE_ACCELERATION_X_G, SENSOR_DATA_TYPE_ACCELERATION_Y_G, SENSOR_DATA_TYPE_ACCELERATION_Z_G};
 		float v[3];
-		if (!report || !values(report, turns ? gk : ak, v)) return S_OK;
+		if (!report || !values(report, turns ? kTurn : kPull, v)) return S_OK;
 		// Windows: x to the right of the screen, y to its top, z out of it, and gravity as the pull
 		// (flat on a table: z = -1). A PS controller: x to the right, y out of its face, z to the player.
 		std::lock_guard<std::mutex> g(data->lock);
@@ -177,7 +195,7 @@ void BuiltInMotion::run() {
 			Sink *sink = new Sink(data, i == 0);
 			sensors[i]->SetEventSink(sink); // keeps its own reference
 			sink->Release();
-			ULONG each = setInterval(sensors[i]);
+			ULONG each = setInterval(sensors[i], i == 0 ? kTurn : kPull, i == 0 ? 0.02 : 0.002);
 			if (i == 0) ms = each;
 		}
 		{

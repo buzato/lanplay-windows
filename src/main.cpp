@@ -49,6 +49,7 @@ extern "C" {
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -112,6 +113,7 @@ struct App {
 	bool capturing = false;
 	int capturedKind = -1, capturedCode = 0;
 	double l3Until = 0, r3Until = 0, optionsUntil = 0;
+	double psPressedAt = -1e9;         // the PS5's home animates in and out: a burst that says nothing about the network
 	std::deque<int> lostWindow;        // frames lost per second, the last 10 seconds
 	double offeredAt = -1e9;
 	bool reconnecting = false;         // ending a session only to start it again lower
@@ -250,6 +252,9 @@ static void onDiscovery(void *, const LPDiscoveredHost *hosts, size_t count) {
 }
 
 static void startDiscovery() {
+#ifdef LANPLAY_TOUR
+	if (SDL_getenv("TOUR_LEVE")) return; // someone is playing on this machine: its ports are the session's
+#endif
 	if (app.discovery) return;
 	std::vector<const char *> known;
 	for (auto &c : app.store.consoles) known.push_back(c.host.c_str());
@@ -596,6 +601,7 @@ static void clearDualSense() {
 
 static void endStream(bool rest) {
 	if (!app.stream) return;
+	if (tilt.readings() > 0) SDL_Log("Giroscópio do aparelho: %d leituras na sessão de %.0f s", tilt.readings(), app.sessionPlayed);
 	tilt.want(false);
 	chosenByHand = false;
 	if (!app.reconnecting && app.launcher.active && app.launcher.standbyOnExit && app.launcher.streamed) rest = true; // --on-stream-exit=standby
@@ -982,6 +988,7 @@ static void sendController() {
 	if (now < app.optionsUntil) s.buttons |= 1 << 12;
 	if (now < app.l3Until) s.buttons |= 1 << 10;
 	if (now < app.r3Until) s.buttons |= 1 << 11;
+	if (s.buttons & (1 << 15)) app.psPressedAt = now;
 	// The Ally's screen is the DualSense touchpad.
 	if (app.touching && !dialog) {
 		s.touch_down = true;
@@ -1105,8 +1112,9 @@ static void updateStats() {
 	s.fps = app.framesThisSecond;
 	app.framesThisSecond = 0;
 	s.lost = app.stream->framesLostLastSecond();
-	app.lostTotal += s.lost;
-	app.lostWindow.push_back(s.lost);
+	int counted = now - app.psPressedAt < 6 ? 0 : s.lost;
+	app.lostTotal += counted;
+	app.lostWindow.push_back(counted);
 	if (app.lostWindow.size() > 10) app.lostWindow.pop_front();
 	if (app.store.settings.autoQuality && !app.controllerOnly && app.sessionKbps > 10000 && now - app.offeredAt > 90) {
 		int sum = 0;
@@ -1297,15 +1305,59 @@ static void forgetLibrary() {
 	SDL_RemovePath(libraryCachePath().c_str());
 }
 
+/// Lower case and without accents: "ragnarok" finds "Ragnarök".
+static std::string plain(const std::string &s) {
+	static const char *latin = "aaaaaaaceeeeiiiidnooooo ouuuuypsaaaaaaaceeeeiiiidnooooo ouuuuypy"; // U+00C0…U+00FF
+	std::string out;
+	for (size_t i = 0; i < s.size(); i++) {
+		unsigned char c = (unsigned char)s[i];
+		if (c == 0xC3 && i + 1 < s.size()) { out += latin[(unsigned char)s[++i] & 0x3F]; continue; }
+		if (c == 0xE2 && i + 2 < s.size()) { i += 2; continue; } // ™, ’, –
+		if (c == 0xC2 && i + 1 < s.size()) { i++; continue; }    // ®
+		out += char(tolower(c));
+	}
+	return out;
+}
+
+/// PSN lists the PS4 and the PS5 editions apart. One card per game: the edition already played, else the PS5's.
+static void oneEdition(std::vector<LibraryGame> &games) {
+	auto letters = [](const std::string &name) {
+		std::string out;
+		for (char c : plain(name)) if (isalnum((unsigned char)c)) out += c;
+		return out;
+	};
+	auto played = [](const LibraryGame &g) { return g.minutesPlayed > 0 || g.lastPlayed > 0; };
+	std::map<std::string, size_t> best;
+	for (size_t i = 0; i < games.size(); i++) {
+		std::string key = letters(games[i].name);
+		if (key.empty()) continue; // a name with no latin letters: keep every one
+		auto it = best.find(key);
+		if (it == best.end()) { best[key] = i; continue; }
+		const LibraryGame &a = games[it->second], &b = games[i];
+		if (played(a) != played(b) ? played(b) : a.platform != "PS5" && b.platform == "PS5") it->second = i;
+	}
+	std::vector<LibraryGame> out;
+	for (size_t i = 0; i < games.size(); i++) {
+		std::string key = letters(games[i].name);
+		if (key.empty() || best[key] == i || played(games[i])) out.push_back(games[i]); // what was played always stays
+	}
+	games.swap(out);
+}
+
 static void loadLibrary(bool force) {
 	if (!app.psn.connected() || app.libraryLoading || (!force && nowSeconds() - app.libraryAt < 600)) return;
 	if (app.libraryWorker.joinable()) app.libraryWorker.join();
 	app.libraryLoading = true;
 	app.libraryAt = nowSeconds();
-	app.libraryWorker = std::thread([] {
+	bool ps4 = false; // with a PS4 paired, its editions matter too
+	for (auto &c : app.store.consoles) ps4 |= !c.ps5;
+	app.libraryWorker = std::thread([ps4] {
 		std::vector<LibraryGame> games;
 		std::string error;
 		bool ok = app.psn.library(games, error);
+		size_t all = games.size();
+		if (!ps4) oneEdition(games);
+		if (all != games.size()) SDL_Log("Biblioteca: %zu jogos, sem as edições repetidas (%zu)", games.size(), all - games.size());
 		std::stable_sort(games.begin(), games.end(), [](const LibraryGame &a, const LibraryGame &b) { return a.lastPlayed > b.lastPlayed; });
 		if (ok && !games.empty() && app.psn.connected()) saveLibraryCache(games);
 		std::lock_guard<std::mutex> g(app.libraryLock);
@@ -1328,20 +1380,6 @@ static int consoleFor(const std::string &platform) {
 static std::string gameMeta(const LibraryGame &g) {
 	std::string played = g.minutesPlayed == 0 && g.lastPlayed == 0 ? "Nunca aberto" : g.minutesPlayed ? hoursText(g.minutesPlayed) : "Já aberto";
 	return played + ", " + (g.platform.empty() ? "PS5" : g.platform) + (g.plus ? ", Plus" : "");
-}
-
-/// Lower case and without accents: "ragnarok" finds "Ragnarök".
-static std::string plain(const std::string &s) {
-	static const char *latin = "aaaaaaaceeeeiiiidnooooo ouuuuypsaaaaaaaceeeeiiiidnooooo ouuuuypy"; // U+00C0…U+00FF
-	std::string out;
-	for (size_t i = 0; i < s.size(); i++) {
-		unsigned char c = (unsigned char)s[i];
-		if (c == 0xC3 && i + 1 < s.size()) { out += latin[(unsigned char)s[++i] & 0x3F]; continue; }
-		if (c == 0xE2 && i + 2 < s.size()) { i += 2; continue; } // ™, ’, –
-		if (c == 0xC2 && i + 1 < s.size()) { i++; continue; }    // ®
-		out += char(tolower(c));
-	}
-	return out;
 }
 
 static bool isFavorite(const std::string &titleID) {
@@ -1409,7 +1447,8 @@ static void libraryScreen() {
 	if (v.loading) told.clear();
 	else if (!error.empty() && v.message.empty() && told != error) { told = error; showToast("Lista da última vez. " + error); }
 	if (!app.psn.connected() && games.empty() && filter == 0 && !search[0]) {
-		v.message = "Entre na PSN para ver aqui os jogos que você já abriu e os que comprou.";
+		v.message = app.psn.expiredLogin() ? "A sua entrada na PSN venceu. Entre de novo para atualizar os seus jogos."
+		                                   : "Entre na PSN para ver aqui os jogos que você já abriu e os que comprou.";
 		v.messageAction = "Entrar na PSN";
 	} else if (!v.message.empty()) v.messageAction = "Tentar de novo";
 	if (v.loading) v.message.clear();
@@ -1507,8 +1546,8 @@ static std::vector<LibraryGame> shelfGames(const Console &c, const PresenceGame 
 }
 
 /// What to tell on the home screen, one thing at a time, and its buttons.
-enum class HomeNotice { None, Crash, Update, Support };
-static bool updateLater = false;
+enum class HomeNotice { None, Crash, Update, SignIn, Support };
+static bool updateLater = false, signInLater = false;
 
 static HomeNotice homeNotice(screens::Notice &n) {
 	if (!app.crashOffer.empty()) {
@@ -1520,6 +1559,11 @@ static HomeNotice homeNotice(screens::Notice &n) {
 		n.text = "LANPlay " + updater.version() + " está pronto para instalar.";
 		n.actions = {"Atualizar agora", "Depois"};
 		return HomeNotice::Update;
+	}
+	if (app.psn.expiredLogin() && !signInLater) {
+		n.text = "A sua entrada na PSN venceu. Sem ela o LANPlay não atualiza os jogos nem abre um direto.";
+		n.actions = {"Entrar na PSN", "Agora não"};
+		return HomeNotice::SignIn;
 	}
 	if (supportShown() && !app.store.supportAsked && app.store.sessionsPlayed >= 20) {
 		n.text = "Curtindo o LANPlay? Ele é gratuito e de código aberto.";
@@ -1542,6 +1586,9 @@ static void answerNotice(HomeNotice which, int action) {
 	} else if (which == HomeNotice::Update) {
 		if (action == 0) installUpdate();
 		else updateLater = true;
+	} else if (which == HomeNotice::SignIn) {
+		if (action == 0) openSettings(CatPSN);
+		else signInLater = true;
 	} else if (which == HomeNotice::Support) {
 		if (action == 0) openSupport();
 		app.store.supportAsked = true;

@@ -88,7 +88,7 @@ void Psn::save() { // caller holds `lock`
 
 bool Psn::connected() {
 	std::lock_guard<std::mutex> g(lock);
-	return !refresh.empty();
+	return !refresh.empty() && !expired;
 }
 
 /// Accepts the bare value or the whole line the npsso page shows ({"npsso":"…"}).
@@ -105,11 +105,18 @@ std::string Psn::npssoValue(const std::string &pasted) {
 	return out.size() >= 32 ? out : "";
 }
 
-static bool exchange(const std::string &form, std::string &access, std::string &refresh, double &expires) {
+/// `refused`: PSN answered that this login is no longer valid (as opposed to no network, or PSN down).
+static bool exchange(const std::string &form, std::string &access, std::string &refresh, double &expires, bool *refused = nullptr) {
 	HttpResponse r = httpPost(kTokenURL, form, {kBasicAuth, "Content-Type: application/x-www-form-urlencoded"});
 	json_object *root = json_tokener_parse(r.body.c_str());
 	std::string a = jsonString(root, "access_token");
-	if (a.empty()) { if (root) json_object_put(root); return false; }
+	if (a.empty()) {
+		std::string reason = jsonString(root, "error"); // e.g. "invalid_grant"; the code only, never the text
+		SDL_Log("PSN: o acesso não foi renovado (HTTP %ld%s%s)", r.status, reason.empty() ? "" : ", ", reason.substr(0, 40).c_str());
+		if (refused) *refused = (r.status == 400 || r.status == 401) && reason == "invalid_grant";
+		if (root) json_object_put(root);
+		return false;
+	}
 	access = a;
 	std::string rf = jsonString(root, "refresh_token");
 	if (!rf.empty()) refresh = rf;
@@ -138,6 +145,7 @@ std::string Psn::connect(const std::string &pasted) {
 	this->access = access;
 	this->refresh = refresh;
 	this->expires = expires;
+	expired = false;
 	save();
 	SDL_Log("PSN conectada (presença)");
 	return "";
@@ -145,6 +153,7 @@ std::string Psn::connect(const std::string &pasted) {
 
 void Psn::disconnect() {
 	std::lock_guard<std::mutex> g(lock);
+	expired = false;
 	access.clear();
 	refresh.clear();
 	hasGame = false;
@@ -152,6 +161,8 @@ void Psn::disconnect() {
 }
 
 std::string Psn::validToken() {
+	if (expired) return "";
+	std::lock_guard<std::mutex> one(renewing);
 	std::string a, rf, before;
 	double exp;
 	{
@@ -161,9 +172,13 @@ std::string Psn::validToken() {
 	before = rf;
 	if (rf.empty()) return "";
 	if (!a.empty() && exp - nowUnix() > 120) return a;
+	bool refused = false;
 	if (!exchange("refresh_token=" + urlEncode(rf) + "&grant_type=refresh_token&scope=" + urlEncode(kScope)
-	              + "&token_format=jwt", a, rf, exp))
+	              + "&token_format=jwt", a, rf, exp, &refused)) {
+		std::lock_guard<std::mutex> g(lock);
+		if (refused && refresh == before) expired = true; // the screens ask to sign in again
 		return "";
+	}
 	std::lock_guard<std::mutex> g(lock);
 	if (refresh != before) return ""; // disconnected or reconnected meanwhile: keep that
 	access = a; refresh = rf; expires = exp;

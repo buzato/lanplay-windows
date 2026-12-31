@@ -16,6 +16,8 @@ static void tourFrame() {
 	static int shown = 0, stage = -1, count = 0;
 	static uint32_t rng = 12345;
 	auto random = [&] { rng = rng * 1664525u + 1013904223u; return rng >> 16; };
+	static const bool light = SDL_getenv("TOUR_LEVE") != nullptr; // beside a session: no discovery, 60 fps, a shorter walk
+	if (light) SDL_Delay(15);
 	ui::keepAnimating();
 	Uint64 now = SDL_GetTicksNS();
 	if (last) { double ms = double(now - last) / 1e6; worst = std::max(worst, ms); sum += ms; count++; }
@@ -85,7 +87,7 @@ static void tourFrame() {
 	}
 	if (++tourFrames % 97 == 0) settingsCategory = int(random() % 10);
 	if (tourFrames % 211 == 0) app.screen = random() % 2 ? Screen::Settings : Screen::Library;
-	if (tourFrames == 4000) {
+	if (tourFrames == (light ? 1200 : 4000)) {
 		tourSave("fim");
 		SDL_Log("Passeio: terminou, %d quadros de botões ao acaso, pior %.1f ms, %.1f s no total", tourFrames, worst, double(now - start) / 1e9);
 		quitLANPlay();

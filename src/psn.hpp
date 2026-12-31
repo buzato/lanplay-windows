@@ -29,7 +29,8 @@ class Psn {
 public:
 	~Psn();
 	void load();
-	bool connected();
+	bool connected();          // false too when PSN no longer accepts the stored login
+	bool expiredLogin() const { return expired; }
 	/// Blocking (network): call from a worker thread. Returns an error message, empty on success.
 	std::string connect(const std::string &pastedNpsso);
 	void disconnect();
@@ -61,6 +62,8 @@ private:
 	void save();
 	void run();
 
+	std::mutex renewing;       // one renewal at a time: PSN may replace the refresh token with each
+	std::atomic<bool> expired{false};
 	std::mutex lock;
 	std::string access, refresh;
 	double expires = 0;        // unix seconds
