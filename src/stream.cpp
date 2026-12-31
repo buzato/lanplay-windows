@@ -10,7 +10,10 @@ double nowSeconds() {
 	return double(SDL_GetPerformanceCounter()) / double(SDL_GetPerformanceFrequency());
 }
 
-Stream::~Stream() { stop(); }
+Stream::~Stream() {
+	stop(); // joins the starter: nothing uses `cancel` after this
+	lp_cancel_free(cancel);
+}
 
 void Stream::start(const Console &console, const Settings &settings, const std::vector<uint8_t> &accountID, int disableAV,
                    PsnRemote *internet) {
@@ -39,6 +42,7 @@ void Stream::start(const Console &console, const Settings &settings, const std::
 		cfg.codec = s.hevc ? LP_CODEC_H265 : LP_CODEC_H264;
 		cfg.packet_loss_max = 0.05;
 		cfg.disable_av = disableAV;
+		cfg.cancel = cancel;
 		std::string token;
 		if (internet) {
 			// Through PSN: an access token and the console's device id on the account.

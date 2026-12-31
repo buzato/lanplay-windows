@@ -37,14 +37,20 @@ namespace AllyPower {
 int get() {
 	int32_t r = 0;
 	if (!call(kDSTS, kPerformanceMode, 0, r)) return -1;
-	int v = r - 65536; // "present" flag in bit 16
-	return v >= 0 && v <= 4 ? v : -1;
+	// Bit 16 says the device exists. The low bits are the mode: 0 to 2 are the ones offered here, and others
+	// come up too (4 manual; the Xbox Ally X answers 7), kept so the same one can be put back afterwards.
+	return (r & 0x10000) ? (r & 0xFF) : -1;
 }
 
 bool set(int mode) {
 	int32_t r = -1;
 	bool ok = call(kDEVS, kPerformanceMode, uint32_t(mode), r);
-	SDL_Log("Modo do Ally: %s (%s)", name(mode), ok ? "aplicado" : "ATKACPI indisponível");
+	SDL_Log("Modo do Ally: %s, %d (%s; agora %d)", name(mode), mode, ok ? "aplicado" : "ATKACPI indisponível", get());
+	// Armoury Crate's own modes (above Silent) may be readable and not settable: do not stay in the game's.
+	if (ok && mode > Silent && get() != mode) {
+		SDL_Log("O Ally não aceitou o modo %d de volta: fica em Desempenho", mode);
+		return call(kDEVS, kPerformanceMode, Performance, r);
+	}
 	return ok;
 }
 
@@ -53,7 +59,7 @@ const char *name(int mode) {
 		case Performance: return "Desempenho";
 		case Turbo: return "Turbo";
 		case Silent: return "Silencioso";
-		default: return "?";
+		default: return "do Armoury Crate";
 	}
 }
 

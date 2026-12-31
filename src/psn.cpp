@@ -11,6 +11,7 @@
 
 #include <cstdio>
 #include <ctime>
+#include <map>
 #include <vector>
 
 static const char *kClientID = "09515159-7237-4370-9b40-3806e67c0891";
@@ -76,8 +77,12 @@ void Psn::save() { // caller holds `lock`
 	json_object_put(root);
 	DATA_BLOB in{DWORD(text.size()), (BYTE *)text.data()}, out{};
 	if (!CryptProtectData(&in, L"LANPlay PSN", nullptr, nullptr, nullptr, 0, &out)) return;
-	FILE *f = fopen(dataPath().c_str(), "wb");
-	if (f) { fwrite(out.pbData, 1, out.cbData, f); fclose(f); }
+	// Written beside and then swapped in: closing (or losing power) halfway must not lose the login.
+	std::string path = dataPath(), fresh = path + ".new";
+	FILE *f = fopen(fresh.c_str(), "wb");
+	bool written = f && fwrite(out.pbData, 1, out.cbData, f) == out.cbData;
+	if (f && fclose(f) != 0) written = false;
+	if (written) MoveFileExA(fresh.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
 	LocalFree(out.pbData);
 }
 
@@ -265,11 +270,58 @@ static int parseDuration(const std::string &p) { // "PT12H30M15S" → minutes
 	return hours * 60 + minutes;
 }
 
+/// Adds the games bought or claimed and never opened (the list above has only the ones played), from the
+/// web library's own query: a stored query, named by its hash. Any failure leaves `out` as it was.
+static void addPurchased(const std::string &token, std::vector<LibraryGame> &out, const std::atomic<bool> &stop) {
+	static const char *kHash = "827a423f6a8ddca4107ac01395af2ec0eafd8396fc7fa204aaf9b7ed2eefa168";
+	auto key = [](const std::string &id) { return id.substr(0, id.find('_')); }; // "PPSA01547_00" → "PPSA01547"
+	std::map<std::string, size_t> known;
+	for (size_t i = 0; i < out.size(); i++) known[key(out[i].titleID)] = i;
+	const int size = 100;
+	for (int start = 0, page = 0; page < 20 && !stop; page++) {
+		std::string variables = "{\"isActive\":true,\"platform\":[\"ps4\",\"ps5\"],\"size\":" + std::to_string(size) + ",\"start\":"
+		                        + std::to_string(start) + ",\"sortBy\":\"ACTIVE_DATE\",\"sortDirection\":\"desc\"}";
+		std::string extensions = std::string("{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"") + kHash + "\"}}";
+		HttpResponse r = httpGet("https://web.np.playstation.com/api/graphql/v1/op?operationName=getPurchasedGameList&variables="
+		                         + urlEncode(variables) + "&extensions=" + urlEncode(extensions),
+		                         {"Authorization: Bearer " + token, "Accept: application/json", "Content-Type: application/json"});
+		json_object *root = r.status == 200 ? json_tokener_parse(r.body.c_str()) : nullptr, *data, *list, *games;
+		size_t count = 0;
+		bool ok = root && json_object_object_get_ex(root, "data", &data) && json_object_is_type(data, json_type_object)
+		          && json_object_object_get_ex(data, "purchasedTitlesRetrieve", &list) && json_object_is_type(list, json_type_object)
+		          && json_object_object_get_ex(list, "games", &games) && json_object_is_type(games, json_type_array);
+		if (ok) {
+			count = json_object_array_length(games);
+			for (size_t i = 0; i < count; i++) {
+				json_object *t = json_object_array_get_idx(games, i), *image;
+				if (!json_object_is_type(t, json_type_object)) continue;
+				LibraryGame g;
+				g.titleID = jsonString(t, "titleId");
+				g.name = jsonString(t, "name");
+				if (g.titleID.empty() || g.name.empty()) continue;
+				g.owned = true;
+				g.plus = jsonString(t, "membership") == "PS_PLUS";
+				auto it = known.find(key(g.titleID));
+				if (it != known.end()) { out[it->second].owned = true; out[it->second].plus = g.plus; continue; }
+				if (json_object_object_get_ex(t, "image", &image) && json_object_is_type(image, json_type_object)) g.imageURL = jsonString(image, "url");
+				g.platform = SDL_strcasecmp(jsonString(t, "platform").c_str(), "PS4") == 0 ? "PS4" : "PS5";
+				known[key(g.titleID)] = out.size();
+				out.push_back(g);
+			}
+		} else {
+			SDL_Log("Jogos comprados: a PSN não devolveu a lista (HTTP %ld, página %d)", r.status, page);
+		}
+		if (root) json_object_put(root);
+		if (count == 0) break; // the end, or a failure
+		start += int(count);
+	}
+}
+
 bool Psn::library(std::vector<LibraryGame> &out, std::string &error) {
 	out.clear();
 	std::string token = validToken();
 	if (token.empty()) { error = "Entre na PSN em Configurações → Conta PSN."; return false; }
-	for (int offset = 0; offset < 600; offset += 200) {
+	for (int offset = 0; offset < 600 && !stop; offset += 200) {
 		HttpResponse r = httpGet("https://m.np.playstation.com/api/gamelist/v2/users/me/titles?categories=ps4_game,ps5_native_game"
 		                         "&limit=200&offset=" + std::to_string(offset), {"Authorization: Bearer " + token});
 		if (r.status != 200) { error = "A PSN não devolveu a lista de jogos (HTTP " + std::to_string(r.status) + ")."; return !out.empty(); }
@@ -295,7 +347,9 @@ bool Psn::library(std::vector<LibraryGame> &out, std::string &error) {
 		if (root) json_object_put(root);
 		if (count < 200) break;
 	}
-	SDL_Log("Biblioteca PSN: %zu jogos", out.size());
+	size_t played = out.size();
+	addPurchased(token, out, stop);
+	SDL_Log("Biblioteca PSN: %zu jogos já abertos, %zu nunca abertos", played, out.size() - played);
 	return true;
 }
 

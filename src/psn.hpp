@@ -15,6 +15,7 @@ struct LibraryGame {
 	std::string titleID, name, imageURL, platform; // "PS5" / "PS4"
 	double lastPlayed = 0;                          // unix seconds
 	int minutesPlayed = 0;
+	bool owned = false, plus = false;             // on the list of purchases; from PlayStation Plus
 };
 
 struct PresenceGame {
@@ -32,6 +33,7 @@ public:
 	/// Blocking (network): call from a worker thread. Returns an error message, empty on success.
 	std::string connect(const std::string &pastedNpsso);
 	void disconnect();
+	void cancel() { stop = true; } // closing: a list being read stops at the next page
 	void shutdown();   // stops the poller (before SDL quits)
 
 	/// Polls presence while an account is known: every 30 s, every 60 s during a session (`active` off,

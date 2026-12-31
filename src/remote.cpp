@@ -86,8 +86,12 @@ void PsnRemote::save() {
 	json_object_put(root);
 	DATA_BLOB in{DWORD(text.size()), (BYTE *)text.data()}, out{};
 	if (!CryptProtectData(&in, L"LANPlay PSN Remote Play", nullptr, nullptr, nullptr, 0, &out)) return;
-	FILE *f = fopen(dataPath().c_str(), "wb");
-	if (f) { fwrite(out.pbData, 1, out.cbData, f); fclose(f); }
+	// Written beside and then swapped in: closing (or losing power) halfway must not lose the login.
+	std::string path = dataPath(), fresh = path + ".new";
+	FILE *f = fopen(fresh.c_str(), "wb");
+	bool written = f && fwrite(out.pbData, 1, out.cbData, f) == out.cbData;
+	if (f && fclose(f) != 0) written = false;
+	if (written) MoveFileExA(fresh.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
 	LocalFree(out.pbData);
 }
 

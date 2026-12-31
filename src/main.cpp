@@ -156,6 +156,7 @@ struct App {
 	bool controllerOnly = false;
 	bool sessionConnected = false; // the console answered and the session started (not just tried)
 	bool shuttingDown = false;
+	double sessionPlayed = 0;          // seconds of this session, without the time the Ally slept
 	double sessionStart = 0, sumRtt = 0, sumLocal = 0, sumMbps = 0;
 	int statSamples = 0, localSamples = 0;
 	char npsso[128] = "";
@@ -244,12 +245,44 @@ static void onDiscovery(void *, const LPDiscoveredHost *hosts, size_t count) {
 }
 
 static void startDiscovery() {
-	if (!app.discovery) { app.discovery = lp_discovery_start(onDiscovery, nullptr); app.discoveryStart = nowSeconds(); }
+	if (app.discovery) return;
+	std::vector<const char *> known;
+	for (auto &c : app.store.consoles) known.push_back(c.host.c_str());
+	app.discovery = lp_discovery_start_known(onDiscovery, nullptr, known.data(), known.size());
+	app.discoveryStart = nowSeconds();
 }
 static void stopDiscovery() {
 	if (app.discovery) { lp_discovery_free(app.discovery); app.discovery = nullptr; }
 	std::lock_guard<std::mutex> g(app.foundLock);
 	app.found.clear();
+}
+/// The networks to search are listed when the search starts. While no console answers, start it again
+/// now and then: the Wi-Fi may have come up, or changed, since.
+static void updateDiscovery() {
+	// The router gave a paired console another address: the MAC says it is the same one.
+	if (app.discovery && !app.stream && app.resume.index < 0) {
+		bool changed = false;
+		std::lock_guard<std::mutex> g(app.foundLock);
+		for (auto &c : app.store.consoles)
+			for (auto &h : app.found) {
+				if (c.macHex.empty() || SDL_strcasecmp(h.host_id, c.macHex.c_str()) != 0 || !h.host_addr[0]) continue;
+				// Only an address: a name someone typed (DNS, VPN) stays.
+				if (c.host != h.host_addr && c.host.find_first_not_of("0123456789.") == std::string::npos) {
+					SDL_Log("%s mudou de endereço: %s → %s", c.nickname.c_str(), c.host.c_str(), h.host_addr);
+					c.host = h.host_addr;
+					changed = true;
+				}
+				break; // the first answer, the one findHost uses (the old address may linger for a moment)
+			}
+		if (changed) app.store.save();
+	}
+	if (!app.discovery || nowSeconds() - app.discoveryStart < 20) return;
+	{
+		std::lock_guard<std::mutex> g(app.foundLock);
+		if (!app.found.empty()) { app.discoveryStart = nowSeconds(); return; }
+	}
+	stopDiscovery();
+	startDiscovery();
 }
 
 static bool findHost(const Console &c, LPDiscoveredHost &out) {
@@ -520,6 +553,7 @@ static void startStream(int index, bool controllerOnly = false, bool internet = 
 	app.controllerOnly = controllerOnly;
 	app.launcher.started = true;
 	app.sessionStart = nowSeconds();
+	app.sessionPlayed = 0;
 	app.sumRtt = app.sumLocal = app.sumMbps = 0;
 	app.statSamples = app.localSamples = 0;
 	app.screen = Screen::Stream;
@@ -588,7 +622,7 @@ static void endStream(bool rest) {
 		SessionRecord r;
 		r.console = c.nickname;
 		r.start = double(time(nullptr)) - (nowSeconds() - app.sessionStart);
-		r.seconds = int(nowSeconds() - app.sessionStart);
+		r.seconds = int(app.sessionPlayed);
 		r.rttMs = app.statSamples ? app.sumRtt / app.statSamples : 0;
 		r.mbps = app.statSamples ? app.sumMbps / app.statSamples : 0;
 		r.localMs = app.localSamples ? app.sumLocal / app.localSamples : 0;
@@ -599,9 +633,9 @@ static void endStream(bool rest) {
 	}
 	// Automatic quality: learn from how this session went (at least a minute of it).
 	if (app.sessionIndex >= 0 && app.sessionIndex < int(app.store.consoles.size()) && app.store.settings.autoQuality
-	    && !app.controllerOnly && nowSeconds() - app.sessionStart >= 60 && app.sessionKbps > 0) {
+	    && !app.controllerOnly && app.sessionPlayed >= 60 && app.sessionKbps > 0) {
 		Console &c = app.store.consoles[app.sessionIndex];
-		double perMinute = app.lostTotal / ((nowSeconds() - app.sessionStart) / 60.0);
+		double perMinute = app.lostTotal / (app.sessionPlayed / 60.0);
 		int before = c.learnedKbps;
 		if (perMinute > 20) c.learnedKbps = roundKbps(app.sessionKbps * 0.75);          // lossy: start lower next time
 		else if (perMinute < 2 && c.learnedKbps > 0) {                                     // clean: try a little higher
@@ -1595,7 +1629,7 @@ static void loadLibrary(bool force) {
 		std::vector<LibraryGame> games;
 		std::string error;
 		app.psn.library(games, error);
-		std::sort(games.begin(), games.end(), [](const LibraryGame &a, const LibraryGame &b) { return a.lastPlayed > b.lastPlayed; });
+		std::stable_sort(games.begin(), games.end(), [](const LibraryGame &a, const LibraryGame &b) { return a.lastPlayed > b.lastPlayed; });
 		std::lock_guard<std::mutex> g(app.libraryLock);
 		app.library = std::move(games);
 		app.libraryError = error;
@@ -1663,7 +1697,6 @@ static void libraryScreen() {
 		const LibraryGame &g = games[i];
 		if (app.libraryFilter == 1 && g.platform != "PS5") continue;
 		if (app.libraryFilter == 2 && g.platform != "PS4") continue;
-		app.art.hint(g.titleID, g.imageURL);
 		if (col) ImGui::SameLine(0, gap);
 		else ImGui::SetCursorPosX(left);
 		ImGui::PushID(int(i));
@@ -1672,7 +1705,9 @@ static void libraryScreen() {
 		bool hot = ImGui::IsItemHovered() || ImGui::IsItemFocused();
 		ImDrawList *dl = ImGui::GetWindowDrawList();
 		ImVec2 q(p.x + card, p.y + card);
-		SDL_Texture *cover = app.art.cover(app.renderer, g.titleID);
+		// Only what is on screen: every purchase ever made would be hundreds of downloads and textures.
+		SDL_Texture *cover = nullptr;
+		if (ImGui::IsItemVisible()) { app.art.hint(g.titleID, g.imageURL); cover = app.art.cover(app.renderer, g.titleID); }
 		if (cover) dl->AddImageRounded(ImTextureRef((ImTextureID)(intptr_t)cover), p, q, ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, S(14));
 		else dl->AddRectFilled(p, q, look::card, S(14));
 		if (hot) dl->AddRect(ImVec2(p.x - S(3), p.y - S(3)), ImVec2(q.x + S(3), q.y + S(3)), look::blue, S(16), 0, S(3));
@@ -1688,7 +1723,7 @@ static void libraryScreen() {
 		dl->AddText(app.semibold, ImGui::GetStyle().FontSizeBase * 0.8f * ImGui::GetStyle().FontScaleDpi, ImVec2(p.x + S(2), q.y + S(8)),
 		            IM_COL32(235, 238, 244, 255), g.name.c_str(), nullptr, card - S(4));
 		char meta[64];
-		SDL_snprintf(meta, sizeof(meta), "%s · %s", g.platform.c_str(), g.minutesPlayed >= 60 ? (std::to_string(g.minutesPlayed / 60) + " h").c_str()
+		SDL_snprintf(meta, sizeof(meta), "%s · %s", g.platform.c_str(), g.minutesPlayed == 0 && g.lastPlayed == 0 ? "nunca aberto" : g.minutesPlayed >= 60 ? (std::to_string(g.minutesPlayed / 60) + " h").c_str()
 		                                                                             : (std::to_string(g.minutesPlayed) + " min").c_str());
 		dl->AddText(ImVec2(p.x + S(2), q.y + S(40)), look::label, meta);
 		ImGui::PopClipRect();
@@ -3498,6 +3533,8 @@ int main(int argc, char **argv) {
 		{ // Windows slept (or the loop stood still for 10 s) in the middle of a game: reconnect on wake.
 			double t = nowSeconds();
 			bool stalled = app.stream && app.lastLoop > 0 && t - app.lastLoop > 10;
+			// Asleep (or frozen by Windows) the loop stands still: those hours are not play time.
+			if (app.stream && app.lastLoop > 0) app.sessionPlayed += std::min(t - app.lastLoop, 1.0);
 			app.lastLoop = t;
 			if (Resume::takeResumed() || stalled) onSystemResumed();
 		}
@@ -3508,6 +3545,7 @@ int main(int argc, char **argv) {
 		if (streaming && !dialog) io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
 		else io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
 
+		updateDiscovery();
 		updateWaking();
 		updateResume();
 		checkGameChange();
@@ -3597,12 +3635,25 @@ int main(int argc, char **argv) {
 	app.shuttingDown = true;
 	endStream(false);
 	stopDiscovery();
+	SDL_HideWindow(app.window); // what is left can take a few seconds: no frozen window meanwhile
+	app.psn.cancel();
 	if (app.psnWorker.joinable()) app.psnWorker.join();
 	if (app.saver.joinable()) app.saver.join(); // a clip being written
 	if (app.launchWorker.joinable()) app.launchWorker.join();
 	if (app.libraryWorker.joinable()) app.libraryWorker.join();
-	for (auto &st : app.abandoned) st->stop();   // waits for a PSN connection still being opened
-	app.abandoned.clear();
+	// A PSN connection still being opened was told to stop; give it a moment to undo what it did on Sony's
+	// servers, without a window. One that takes longer (a request in flight) must not keep LANPlay, or the
+	// launcher waiting for it, open: it is left behind and the process ends without waiting for it.
+	bool leftBehind = false;
+	if (!app.abandoned.empty()) {
+		double until = nowSeconds() + 3;
+		for (auto &st : app.abandoned) {
+			while (st->starting() && nowSeconds() < until) SDL_Delay(20);
+			if (st->starting()) { leftBehind = true; (void)st.release(); }
+			else st->stop();
+		}
+		app.abandoned.clear();
+	}
 	// Stop the worker threads while SDL and the log still exist (not in App's static destructor).
 	app.psn.shutdown();
 	app.art.shutdown();
@@ -3619,7 +3670,11 @@ int main(int argc, char **argv) {
 	ImGui::DestroyContext();
 	SDL_DestroyRenderer(app.renderer);
 	SDL_DestroyWindow(app.window);
-	SDL_Log("LANPlay fechou normalmente (código %d)", app.launcher.exitCode);
+	SDL_Log("LANPlay fechou normalmente (código %d)%s", app.launcher.exitCode, leftBehind ? ", sem esperar a tentativa pela PSN" : "");
+	if (leftBehind) { // its thread still uses SDL and the log: end here, with both alive
+		if (logFile) fflush(logFile);
+		TerminateProcess(GetCurrentProcess(), UINT(app.launcher.exitCode));
+	}
 	SDL_SetLogOutputFunction(nullptr, nullptr);
 	SDL_Quit();
 	if (logFile) { FILE *f = logFile; logFile = nullptr; fclose(f); }

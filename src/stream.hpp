@@ -50,11 +50,11 @@ public:
 	void keyboardText(const std::string &utf8);
 	void keyboardDone(bool accept);
 	bool viaInternet() const { return internetSession; }
-	/// Still inside lp_session_start (a PSN connection can take tens of seconds and cannot be cut short).
+	/// Still inside lp_session_start (a PSN connection can take tens of seconds).
 	bool starting() const { return starter.joinable() && !starterDone; }
-	/// Gives up on a session that is still starting without waiting: the starter frees it when
-	/// lp_session_start returns. Call stop() once `starting()` is false.
-	void abandon() { abandoned = true; phaseValue = Ended; }
+	/// Gives up on a session that is still starting without waiting: the attempt is interrupted, and the
+	/// starter frees what it made when lp_session_start returns. Call stop() once `starting()` is false.
+	void abandon() { abandoned = true; phaseValue = Ended; lp_cancel(cancel); }
 	/// DualSense haptics (sent by the PS5 as audio) since the last call: the strongest mean |sample|
 	/// of the left and right actuators, 0…32767. False when none came in meanwhile.
 	bool takeHaptics(uint32_t &left, uint32_t &right);
@@ -93,6 +93,7 @@ private:
 	bool decoderStop = false;
 
 	std::thread starter;
+	LPCancel *cancel = lp_cancel_new();
 	std::mutex sessionLock;
 	LPSession *session = nullptr;
 	std::atomic<int> phaseValue{Connecting};
